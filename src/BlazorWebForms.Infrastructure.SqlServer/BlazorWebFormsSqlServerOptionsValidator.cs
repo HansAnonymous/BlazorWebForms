@@ -54,7 +54,12 @@ internal sealed class BlazorWebFormsSqlServerOptionsValidator : IValidateOptions
         }
 
         var strategy = options.EmailProviderStrategy?.Trim() ?? string.Empty;
-        if (strategy.Equals("Smtp", StringComparison.OrdinalIgnoreCase))
+        if (!new[] { "DryRun", "SendGrid", "Smtp", "Graph" }.Contains(strategy, StringComparer.OrdinalIgnoreCase))
+            failures.Add("EmailProviderStrategy must be DryRun, SendGrid, Smtp, or Graph.");
+        if (options.EnableOutboundEmail && options.RestrictEmailRecipients && !strategy.Equals("DryRun", StringComparison.OrdinalIgnoreCase)
+            && (options.EmailRecipientAllowList is null || options.EmailRecipientAllowList.Length == 0 || options.EmailRecipientAllowList.Any(string.IsNullOrWhiteSpace)))
+            failures.Add("At least one non-empty allowed email recipient is required when recipient restrictions are enabled.");
+        if (options.EnableOutboundEmail && strategy.Equals("Smtp", StringComparison.OrdinalIgnoreCase))
         {
             if (string.IsNullOrWhiteSpace(options.SmtpHost))
             {
@@ -67,7 +72,7 @@ internal sealed class BlazorWebFormsSqlServerOptionsValidator : IValidateOptions
             }
         }
 
-        if (strategy.Equals("SendGrid", StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(options.SendGridApiKey))
+        if (options.EnableOutboundEmail && strategy.Equals("SendGrid", StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(options.SendGridApiKey))
         {
             failures.Add("SendGridApiKey is required when EmailProviderStrategy is 'SendGrid'.");
         }

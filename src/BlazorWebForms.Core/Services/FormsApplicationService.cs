@@ -27,9 +27,25 @@ public sealed class FormsApplicationService(
     IConditionEvaluator conditionEvaluator,
     ICaptchaValidator captchaValidator,
     IFormAnalyticsStore analyticsStore,
-    ILogger<FormsApplicationService> logger)
+    ILogger<FormsApplicationService> logger,
+    IEnumerable<IEntryFinalizationHandler>? finalizationHandlers = null)
 {
     private const int DefaultAdminEntryPageSize = 100;
+
+    private async Task NotifyEntryFinalizedAsync(FormAggregate form, FormDefinition definition, EntryRecord entry, CancellationToken cancellationToken)
+    {
+        foreach (var handler in finalizationHandlers ?? [])
+        {
+            try
+            {
+                await handler.HandleAsync(form, definition, entry, cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Finalization handler {Handler} failed for persisted entry {EntryId}.", handler.GetType().FullName, entry.Id);
+            }
+        }
+    }
 
     public async Task SeedAsync(CancellationToken cancellationToken = default)
     {
@@ -824,6 +840,8 @@ public sealed class FormsApplicationService(
         if (templatedEnabled && draft is not null) await SaveWorkflowDraftAsync(entry, expectedToken, cancellationToken);
         else await repository.SaveEntryAsync(entry, cancellationToken);
         metadataCache.InvalidateForms();
+        if (entry.Status == EntryStatus.Submitted)
+            await NotifyEntryFinalizedAsync(form, definition, entry, cancellationToken);
         await emailNotifier.NotifyManagersAsync(form, entry, cancellationToken);
         await NotifyPendingApproverAssignmentsAsync(form, entry, cancellationToken);
         await webhookDispatcher.DispatchAsync(form, WebhookTriggerEvent.EntrySubmitted, entry, cancellationToken);
@@ -1246,6 +1264,13 @@ public sealed class FormsApplicationService(
         else
             await repository.SaveEntryAsync(entry, cancellationToken);
         metadataCache.InvalidateForms();
+        if (entry.Status == EntryStatus.Approved)
+        {
+            if (definition is not null)
+                await NotifyEntryFinalizedAsync(form, definition, entry, cancellationToken);
+            else
+                logger.LogError("Finalized entry {EntryId} has no matching form version {FormVersionId}; finalization notifications were not sent.", entry.Id, entry.FormVersionId);
+        }
         await webhookDispatcher.DispatchAsync(form, WebhookTriggerEvent.StepApproved, entry, cancellationToken);
 
         if (entry.Status == EntryStatus.Approved)
@@ -1427,6 +1452,8 @@ public sealed class FormsApplicationService(
 
         await repository.SaveEntryAsync(entry, cancellationToken);
         metadataCache.InvalidateForms();
+        if (entry.Status == EntryStatus.Submitted)
+            await NotifyEntryFinalizedAsync(form, definition, entry, cancellationToken);
         await webhookDispatcher.DispatchAsync(form, WebhookTriggerEvent.EntryResubmitted, entry, cancellationToken);
 
         if (entry.ApprovalSteps.Count > 0)

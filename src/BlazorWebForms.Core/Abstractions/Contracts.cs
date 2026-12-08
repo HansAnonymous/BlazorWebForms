@@ -44,6 +44,15 @@ public interface IEmailNotifier
     }
 }
 
+/// <summary>
+/// Handles a persisted entry submitted without pending approvals or fully approved.
+/// The definition is the entry's published version. Handler failures are logged and do not roll back the entry.
+/// </summary>
+public interface IEntryFinalizationHandler
+{
+    Task HandleAsync(FormAggregate form, FormDefinition definition, EntryRecord entry, CancellationToken cancellationToken = default);
+}
+
 public interface ICurrentUserContext
 {
     UserProfile GetCurrentUser();

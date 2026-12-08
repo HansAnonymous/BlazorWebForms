@@ -9,6 +9,12 @@ using Microsoft.Extensions.Options;
 
 RunOptionsValidationGuards();
 
+if (args.Contains("--email-settings"))
+{
+    await EmailSettingsRegressionTests.RunAsync();
+    return;
+}
+
 if (args.Contains("--startup-legacy"))
 {
     await TestLegacyStartupAsync();

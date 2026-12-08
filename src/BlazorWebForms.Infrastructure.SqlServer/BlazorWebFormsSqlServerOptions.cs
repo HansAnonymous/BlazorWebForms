@@ -28,6 +28,8 @@ public sealed class BlazorWebFormsSqlServerOptions
     public string EmailProviderStrategy { get; set; } = "DryRun";
     public string EmailFromAddress { get; set; } = string.Empty;
     public string EmailFromDisplayName { get; set; } = "BlazorWebForms";
+    public bool RestrictEmailRecipients { get; set; }
+    public string[] EmailRecipientAllowList { get; set; } = [];
 
     public string? SmtpHost { get; set; }
     public int SmtpPort { get; set; } = 587;

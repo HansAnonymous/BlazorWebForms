@@ -12,8 +12,10 @@ internal static class HandoffRegressionTests
         var repo = new FakeRepository { DetachedEntries = true };
         var users = new MutableUserContext();
         var notifier = new FakeEmailNotifier();
+        var finalizations = new RecordingFinalizationHandler();
         var services = new ServiceCollection();
         services.AddBlazorWebFormsCore();
+        services.AddSingleton<IEntryFinalizationHandler>(finalizations);
         services.AddSingleton<IFormsRepository>(repo);
         services.AddSingleton<ICurrentUserContext>(users);
         services.AddSingleton<IEmailNotifier>(notifier);
@@ -92,6 +94,8 @@ internal static class HandoffRegressionTests
         await Throws(() => app.SubmitEntryAsync(form.Id, new() { DraftEntryId = id }), "Required final answer blocks submit");
         var submitted = await app.SubmitEntryAsync(form.Id, new() { DraftEntryId = id, Answers = new() { ["last"] = "final", ["__handoff.stepId"] = "one" } });
         Check(submitted.Status == EntryStatus.Submitted && submitted.Answers["__handoff.stepId"] == "three" && submitted.Answers["middle"] == "middle value" && submitted.Files.Single().FileName == "one.txt", "Final submit preserves answers files and trusted step");
+        Check(finalizations.Events.Count(e => e.EntryId == id && e.Status == EntryStatus.Submitted && e.Title == "Handoff") == 1,
+            "Submission without pending approvals raises one finalization event with its published definition");
         await Throws(() => app.ReviseEntryAsync(id, new() { ["first"] = "tamper" }), "Submitted revision enforces step permissions");
 
         users.Email = "first@example.com";
@@ -144,11 +148,18 @@ internal static class HandoffRegressionTests
         await Throws(() => app.SaveDraftSubmissionAsync(badForm.Id, new()), "Invalid step configuration rejected");
 
         var plainForm = new FormAggregate { Publication = { AccessMode = FormAccessMode.Authenticated } };
-        plainForm.Versions.Add(new FormVersionRecord { VersionNumber = 1, DefinitionJson = serializer.Serialize(new FormDefinition()) });
+        plainForm.Versions.Add(new FormVersionRecord { VersionNumber = 1, DefinitionJson = serializer.Serialize(new FormDefinition { Title = "Original version" }) });
         await repo.SaveFormAsync(plainForm);
         var plain = await app.SaveDraftSubmissionAsync(plainForm.Id, new() { Answers = new() { ["a"] = "one", ["b"] = "two" }, Files = [file] });
         plain = await app.SaveDraftSubmissionAsync(plainForm.Id, new() { DraftEntryId = plain.Id, Answers = new() { ["a"] = "changed" } });
         Check(!plain.Answers.ContainsKey("b") && plain.Files.Count == 0, "Non-workflow omitted answers and files retain replacement semantics");
+        Check(!finalizations.Events.Any(e => e.EntryId == plain.Id), "Saving a draft does not finalize it");
+        var rejected = new EntryRecord { FormId = plainForm.Id, FormVersionId = plainForm.Versions[0].Id, Status = EntryStatus.Rejected, SubmittedByEmail = users.Email };
+        await repo.SaveEntryAsync(rejected);
+        plainForm.Versions.Add(new FormVersionRecord { VersionNumber = 2, DefinitionJson = serializer.Serialize(new FormDefinition { Title = "New version" }) });
+        var resubmittedWithoutApproval = await app.ResubmitEntryAsync(rejected.Id, new());
+        Check(resubmittedWithoutApproval.Status == EntryStatus.Submitted && finalizations.Events.Count(e => e.EntryId == rejected.Id && e.Title == "Original version") == 1,
+            "Resubmission without approvals finalizes using the entry's published version");
 
         var legacy = new FormDefinition { Metadata = { ["form.settings"] = "{\"templatedFormEnabled\":true}" }, Sections = [new FormSectionDefinition { Fields = [Field("from", "Initiator"), Field("to", "Recipient")] }] };
         var legacyForm = new FormAggregate { Publication = { AccessMode = FormAccessMode.Authenticated } };
@@ -165,11 +176,11 @@ internal static class HandoffRegressionTests
         var legacySubmitted = await app.SubmitEntryAsync(legacyForm.Id, new() { DraftEntryId = legacyDraft.Id, Answers = new() { ["to"] = "second" } });
         Check(legacySubmitted.Answers["from"] == "first" && legacySubmitted.Answers["to"] == "second", "Upgraded legacy handoff remains functional");
         await TestDraftUpgradeAsync(app, repo, users, serializer);
-        await TestUnifiedWorkflowAsync(app, repo, users, serializer);
+        await TestUnifiedWorkflowAsync(app, repo, users, serializer, finalizations);
         Console.WriteLine("Handoff regression tests passed.");
     }
 
-    private static async Task TestUnifiedWorkflowAsync(FormsApplicationService app, FakeRepository repo, MutableUserContext users, IFormDefinitionSerializer serializer)
+    private static async Task TestUnifiedWorkflowAsync(FormsApplicationService app, FakeRepository repo, MutableUserContext users, IFormDefinitionSerializer serializer, RecordingFinalizationHandler finalizations)
     {
         var condition = JsonSerializer.Serialize(new VisibilityConditionDefinition
         {
@@ -261,6 +272,7 @@ internal static class HandoffRegressionTests
         var approvedDraft = await app.ApproveStepAsync(draft.Id, waitingForDraftApproval.ApprovalSteps.Single().Id, "signed-draft-v1");
         Check(approvedDraft.Status == EntryStatus.Draft && approvedDraft.ApprovalAuditTrail.Any(audit => audit.Signature == "signed-draft-v1"),
             "Completing all pre-submission approvals returns the editable draft with signature history");
+        Check(!finalizations.Events.Any(e => e.EntryId == draft.Id), "Pending and approved drafts do not trigger finalization");
 
         users.Email = "final@example.com";
         var changedFile = new SubmittedFileInput { FieldId = "attachment", File = new StoredFile { FileName = "same.txt", RelativePath = "two.txt", Sha256 = "hash-two" } };
@@ -302,6 +314,7 @@ internal static class HandoffRegressionTests
         users.Email = "legal@example.com";
         var postApproval = await app.ApproveStepAsync(submittedForPostApproval.Id,
             submittedForPostApproval.ApprovalSteps.Single(step => step.ApproverId == "legal").Id, string.Empty);
+        Check(!finalizations.Events.Any(e => e.EntryId == draft.Id), "Intermediate post-submission approval does not finalize");
         var approvalCopy = JsonSerializer.Deserialize<EntryRecord>(JsonSerializer.Serialize(postApproval))!;
         approvalCopy.Id = Guid.NewGuid();
         await repo.SaveEntryAsync(approvalCopy);
@@ -340,6 +353,8 @@ internal static class HandoffRegressionTests
         var fullyApproved = await app.ApproveStepAsync(secondPostApproval.Id,
             secondPostApproval.ApprovalSteps.Single(step => step.ApproverId == "conditional").Id, string.Empty);
         Check(fullyApproved.Status == EntryStatus.Approved, "Post-submission approvals complete after pre-approval on resubmission");
+        Check(finalizations.Events.Count(e => e.EntryId == draft.Id && e.Status == EntryStatus.Approved && e.Title == "Unified workflow") == 1,
+            "Only the final post-submission approval triggers finalization");
 
         var changedApprovalDefinition = serializer.Deserialize(form.Versions[0].DefinitionJson);
         var approverConfiguration = JsonNode.Parse(changedApprovalDefinition.Metadata["approvers"])!.AsArray();
