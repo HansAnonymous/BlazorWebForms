@@ -26,6 +26,7 @@ internal static class HandoffRegressionTests
         await using var provider = services.BuildServiceProvider();
         var app = provider.GetRequiredService<FormsApplicationService>();
         var serializer = provider.GetRequiredService<IFormDefinitionSerializer>();
+        TestOrderedStageSelection(provider.GetRequiredService<IConditionEvaluator>());
         var definition = new FormDefinition
         {
             Title = "Handoff",
@@ -77,6 +78,15 @@ internal static class HandoffRegressionTests
         users.Email = "second@example.com";
         Check((await app.GetDraftSubmissionAsync(form.Id, id))?.Id == id, "Recipient can retrieve by id");
         await Throws(() => app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = id, RecipientEmail = "third@example.com" }), "Required current-step answer blocks transfer");
+        await Throws(() => app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = id, RecipientEmail = "third@example.com", TargetStageId = "three" }), "A return cannot skip forward");
+        await Throws(() => app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = id, RecipientEmail = "third@example.com", TargetStageId = "two" }), "A return cannot target the current stage");
+        await Throws(() => app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = id, RecipientEmail = "third@example.com", TargetStageId = "missing" }), "A return cannot target an unknown stage");
+        var returned = await app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = id, RecipientEmail = "first@example.com", TargetStageId = "one" });
+        Check(returned.Answers["__handoff.stepId"] == "one" && returned.SubmittedByEmail == "first@example.com" && returned.Answers["first"] == "original" && returned.Files.Count == 1, "Incomplete stage returns to a prior participant without losing answers or files");
+        await Throws(() => app.SaveDraftSubmissionAsync(form.Id, new() { DraftEntryId = id }), "Returning participant loses access after transfer");
+        users.Email = "first@example.com";
+        await app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = id, RecipientEmail = "second@example.com" });
+        users.Email = "second@example.com";
         await Throws(() => app.SaveDraftSubmissionAsync(form.Id, new() { DraftEntryId = id, Answers = new() { ["first"] = "tamper" } }), "Protected answer blocked");
         await Throws(() => app.SaveDraftSubmissionAsync(form.Id, new() { DraftEntryId = id, Files = [file] }), "Protected file blocked");
         await Throws(() => app.SaveDraftSubmissionAsync(form.Id, new() { DraftEntryId = id, Answers = new() { ["ATTACHMENT"] = null } }), "Case-insensitive protected file removal blocked");
@@ -91,6 +101,13 @@ internal static class HandoffRegressionTests
         users.Email = "third@example.com";
         await Throws(() => app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = id, RecipientEmail = "fourth@example.com" }), "Final step cannot transfer");
         await Throws(() => app.SaveDraftSubmissionAsync(form.Id, new() { DraftEntryId = id, Answers = new() { ["middle"] = "tamper" } }), "Middle step locked for final actor");
+        var finalReturn = await app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = id, RecipientEmail = "first@example.com", TargetStageId = "one" });
+        Check(finalReturn.Answers["__handoff.stepId"] == "one" && finalReturn.SubmittedByEmail == "first@example.com", "Final stage can return directly to an earlier stage");
+        users.Email = "first@example.com";
+        await app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = id, RecipientEmail = "second@example.com" });
+        users.Email = "second@example.com";
+        await app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = id, RecipientEmail = "third@example.com" });
+        users.Email = "third@example.com";
         await Throws(() => app.SubmitEntryAsync(form.Id, new() { DraftEntryId = id }), "Required final answer blocks submit");
         var submitted = await app.SubmitEntryAsync(form.Id, new() { DraftEntryId = id, Answers = new() { ["last"] = "final", ["__handoff.stepId"] = "one" } });
         Check(submitted.Status == EntryStatus.Submitted && submitted.Answers["__handoff.stepId"] == "three" && submitted.Answers["middle"] == "middle value" && submitted.Files.Single().FileName == "one.txt", "Final submit preserves answers files and trusted step");
@@ -177,6 +194,10 @@ internal static class HandoffRegressionTests
         Check(legacySubmitted.Answers["from"] == "first" && legacySubmitted.Answers["to"] == "second", "Upgraded legacy handoff remains functional");
         await TestDraftUpgradeAsync(app, repo, users, serializer);
         await TestUnifiedWorkflowAsync(app, repo, users, serializer, finalizations);
+        await TestStageApproverAssignmentAsync(app, repo, users, serializer);
+        await TestConditionalHandoffAsync(app, repo, users, serializer);
+        await TestStageTypesAsync(app, repo, users, serializer);
+        await TestApprovalReturnOrderAsync(app, repo, users, serializer);
         Console.WriteLine("Handoff regression tests passed.");
     }
 
@@ -275,6 +296,19 @@ internal static class HandoffRegressionTests
         Check(!finalizations.Events.Any(e => e.EntryId == draft.Id), "Pending and approved drafts do not trigger finalization");
 
         users.Email = "final@example.com";
+        var approvedStepId = approvedDraft.ApprovalSteps.Single().Id;
+        var delegatedUtc = DateTimeOffset.UtcNow;
+        approvedDraft.ApprovalSteps.Single().DelegatedToEmail = "delegate@example.com";
+        approvedDraft.ApprovalSteps.Single().DelegatedToName = "Delegate";
+        approvedDraft.ApprovalSteps.Single().DelegatedUtc = delegatedUtc;
+        await repo.SaveEntryAsync(approvedDraft);
+        var unchanged = await app.SaveDraftSubmissionAsync(form.Id, new() { DraftEntryId = draft.Id, Answers = new() { ["answer"] = "ready", ["__handoff.stepId"] = "start" } });
+        var reloadedApproval = (await repo.GetEntryAsync(draft.Id))!;
+        var reloadedStep = reloadedApproval.ApprovalSteps.Single();
+        Check(unchanged.Answers["__handoff.stepId"] == "final" && reloadedApproval.Answers["__handoff.stepId"] == "final" &&
+              reloadedStep.Id == approvedStepId && reloadedStep.Status == ApprovalStepStatus.Approved && reloadedStep.Signature == "signed-draft-v1" &&
+              reloadedStep.DelegatedToEmail == "delegate@example.com" && reloadedStep.DelegatedToName == "Delegate" && reloadedStep.DelegatedUtc == delegatedUtc,
+            "An unchanged draft save preserves the trusted stage, signed approval and delegation through repository reload");
         var changedFile = new SubmittedFileInput { FieldId = "attachment", File = new StoredFile { FileName = "same.txt", RelativePath = "two.txt", Sha256 = "hash-two" } };
         var editedDraft = await app.SaveDraftSubmissionAsync(form.Id, new()
         {
@@ -283,8 +317,9 @@ internal static class HandoffRegressionTests
             Files = [changedFile]
         });
         Check(editedDraft.ApprovalSteps.Single().Status == ApprovalStepStatus.Pending &&
+              editedDraft.ApprovalSteps.Single().DelegatedToEmail is null &&
               editedDraft.ApprovalAuditTrail.Any(audit => audit.Signature == "signed-draft-v1") && editedDraft.Files.Single().Sha256 == "hash-two",
-            "A file-only edit resets prior draft approval while retaining its signed audit history");
+            "A file-only edit resets prior draft approval and delegation while retaining its signed audit history");
         waitingForDraftApproval = await app.SubmitEntryAsync(form.Id, new()
         {
             DraftEntryId = editedDraft.Id,
@@ -368,6 +403,338 @@ internal static class HandoffRegressionTests
             "Published approver changes cannot carry forward an earlier signed draft approval");
     }
 
+    private static async Task TestStageTypesAsync(FormsApplicationService app, FakeRepository repo, MutableUserContext users, IFormDefinitionSerializer serializer)
+    {
+        var options = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+        var legacy = JsonSerializer.Deserialize<WorkflowStageDefinition>("{\"id\":\"a\",\"name\":\"A\"}", options)!;
+        Check(legacy.Type == WorkflowStageType.Handoff, "An untyped legacy stage defaults to handoff");
+        var approver = new WorkflowStageDefinition { Id = "review-stage", Name = "Review", Type = WorkflowStageType.Approver, ApproverId = "reviewer",
+            Condition = new VisibilityConditionDefinition { Rules = [new VisibilityRuleDefinition { FieldId = "field", Value = "yes" }] } };
+        var json = JsonSerializer.Serialize(approver, options);
+        var roundTrip = JsonSerializer.Deserialize<WorkflowStageDefinition>(json, options)!;
+        Check(json.Contains("\"type\":\"Approver\"", StringComparison.Ordinal) && roundTrip.Type == WorkflowStageType.Approver &&
+              roundTrip.Id == "review-stage" && roundTrip.ApproverId == "reviewer" && roundTrip.Condition?.Rules.Single().FieldId == "field",
+            "Stage type, separate approver reference and conditions round-trip by name");
+        Check(!JsonSerializer.Serialize(legacy, options).Contains("approverId", StringComparison.Ordinal), "Legacy handoff stages omit the absent approver reference");
+        foreach (var invalid in new[] { "\"unknown\"", "1", "null", "{}" })
+        {
+            var rejected = false;
+            try { JsonSerializer.Deserialize<WorkflowStageDefinition>($"{{\"type\":{invalid}}}", options); }
+            catch (JsonException) { rejected = true; }
+            Check(rejected, "Invalid stage type is rejected by the serializer");
+        }
+
+        var stagedDefinition = new FormDefinition
+        {
+            Metadata =
+            {
+                ["approvers"] = "[{\"id\":\"reviewer\",\"label\":\"Reviewer\",\"approverEmail\":\"reviewer@example.com\"}]",
+                ["form.settings"] = JsonSerializer.Serialize(new
+                {
+                    templatedFormEnabled = true,
+                    handoffSteps = new WorkflowStageDefinition[]
+                    {
+                        new() { Id = "start", Name = "Start" }, approver, new() { Id = "finish", Name = "Finish" }
+                    }
+                }, options)
+            },
+            Sections = [new FormSectionDefinition { Fields = [Field("field", "Any")] }]
+        };
+        TestStageApproverReferences(serializer, stagedDefinition);
+        users.Email = "typed@example.com";
+        var savedDefinition = await app.SaveDraftAsync(new() { Name = "Ordered stages", Slug = $"ordered-{Guid.NewGuid():N}", Definition = stagedDefinition });
+        var reloaded = (await repo.GetFormAsync(savedDefinition.Id))!.DraftDefinition;
+        using (var savedSettings = JsonDocument.Parse(reloaded.Metadata["form.settings"]))
+        {
+            var stages = savedSettings.RootElement.GetProperty("handoffSteps").EnumerateArray().ToList();
+            Check(stages.Count == 3 && stages[0].GetProperty("id").GetString() == "start" &&
+                  stages[1].GetProperty("id").GetString() == "review-stage" && stages[1].GetProperty("approverId").GetString() == "reviewer" &&
+                  stages[1].GetProperty("condition").GetProperty("rules")[0].GetProperty("fieldId").GetString() == "field" &&
+                  stages[2].GetProperty("id").GetString() == "finish", "Saved definitions retain stage order, conditions and approver references");
+        }
+        await Throws(() => app.PublishAsync(savedDefinition.Id), "An ordered approval definition cannot be published before transitions are supported");
+        var invalidReference = serializer.Deserialize(serializer.Serialize(stagedDefinition));
+        var invalidSettings = JsonNode.Parse(invalidReference.Metadata["form.settings"])!;
+        invalidSettings["handoffSteps"]![1]!["approverId"] = "missing";
+        invalidReference.Metadata["form.settings"] = invalidSettings.ToJsonString();
+        var invalidForm = await app.SaveDraftAsync(new() { Name = "Invalid ordered stages", Slug = $"ordered-{Guid.NewGuid():N}", Definition = invalidReference });
+        try
+        {
+            await app.PublishAsync(invalidForm.Id);
+            throw new Exception("An unknown approver reference was published.");
+        }
+        catch (InvalidOperationException ex) when (ex.Message.Contains("unknown approver", StringComparison.Ordinal)) { }
+        invalidForm.Versions.Add(new FormVersionRecord { VersionNumber = 1, DefinitionJson = serializer.Serialize(invalidReference) });
+        await repo.SaveFormAsync(invalidForm);
+        try
+        {
+            await app.SaveDraftSubmissionAsync(invalidForm.Id, new() { StartNew = true });
+            throw new Exception("An unknown approver reference was used at runtime.");
+        }
+        catch (InvalidOperationException ex) when (ex.Message.Contains("unknown approver", StringComparison.Ordinal)) { }
+
+        foreach (var typeProperty in new[] { "\"type\":\"Approver\"", "\"Type\":\"Approver\"", "\"TYPE\":\"Approver\"", "\"type\":\"unknown\"", "\"type\":1", "\"type\":\"Handoff\",\"Type\":\"Approver\"" })
+        {
+            var definition = new FormDefinition
+            {
+                Metadata = { ["form.settings"] = $"{{\"templatedFormEnabled\":true,\"handoffSteps\":[{{\"id\":\"first\",\"name\":\"First\"}},{{\"id\":\"next\",\"name\":\"Next\",{typeProperty}}}]}}" },
+                Sections = [new FormSectionDefinition { Fields = [Field("field", "Any")] }]
+            };
+            var form = new FormAggregate { Publication = { AccessMode = FormAccessMode.Authenticated } };
+            form.Versions.Add(new FormVersionRecord { VersionNumber = 1, DefinitionJson = serializer.Serialize(definition) });
+            await repo.SaveFormAsync(form);
+            users.Email = "typed@example.com";
+            await Throws(() => app.SaveDraftSubmissionAsync(form.Id, new() { StartNew = true }), "Unsupported or invalid stage type must not be routed as a handoff");
+            var unpublished = await app.SaveDraftAsync(new() { Name = "Typed stage", Slug = $"typed-{Guid.NewGuid():N}", Definition = definition });
+            await Throws(() => app.PublishAsync(unpublished.Id), "Unsupported or invalid stage type must not be published");
+        }
+
+        var supported = new FormDefinition
+        {
+            Metadata = { ["form.settings"] = "{\"templatedFormEnabled\":true,\"handoffSteps\":[{\"id\":\"a\",\"name\":\"A\",\"type\":\"Handoff\"},{\"id\":\"b\",\"name\":\"B\",\"Type\":\"handoff\"}]}" },
+            Sections = [new FormSectionDefinition { Fields = [Field("field", "Any")] }]
+        };
+        var valid = await app.SaveDraftAsync(new() { Name = "Handoffs", Slug = $"typed-{Guid.NewGuid():N}", Definition = supported });
+        await app.PublishAsync(valid.Id);
+        var draft = await app.SaveDraftSubmissionAsync(valid.Id, new() { StartNew = true });
+        var transferred = await app.TransferDraftSubmissionAsync(valid.Id, new() { DraftEntryId = draft.Id, RecipientEmail = "next@example.com" });
+        Check(transferred.Answers["__handoff.stepId"] == "b", "Explicit handoff types retain normal routing");
+    }
+
+    private static void TestStageApproverReferences(IFormDefinitionSerializer serializer, FormDefinition source)
+    {
+        var valid = serializer.Deserialize(serializer.Serialize(source));
+        WorkflowStageReferenceValidator.Validate(valid);
+        var settings = JsonNode.Parse(valid.Metadata["form.settings"])!;
+        settings["approverAssignmentStageIds"] = new JsonObject { ["reviewer"] = "start" };
+        valid.Metadata["form.settings"] = settings.ToJsonString();
+        WorkflowStageReferenceValidator.Validate(valid);
+
+        void Reject(FormDefinition definition, string expected)
+        {
+            try { WorkflowStageReferenceValidator.Validate(definition); }
+            catch (InvalidOperationException ex) when (ex.Message.Contains(expected, StringComparison.Ordinal)) { return; }
+            throw new InvalidOperationException($"Expected reference validation error: {expected}");
+        }
+        FormDefinition Copy() => serializer.Deserialize(serializer.Serialize(valid));
+        var missing = Copy();
+        var missingSettings = JsonNode.Parse(missing.Metadata["form.settings"])!;
+        missingSettings["handoffSteps"]![1]!.AsObject().Remove("approverId");
+        missing.Metadata["form.settings"] = missingSettings.ToJsonString();
+        Reject(missing, "must reference a configured approver");
+        var unknown = Copy();
+        var unknownSettings = JsonNode.Parse(unknown.Metadata["form.settings"])!;
+        unknownSettings["handoffSteps"]![1]!["approverId"] = "unknown";
+        unknown.Metadata["form.settings"] = unknownSettings.ToJsonString();
+        Reject(unknown, "unknown approver");
+        var wrongCase = Copy();
+        var wrongCaseSettings = JsonNode.Parse(wrongCase.Metadata["form.settings"])!;
+        wrongCaseSettings["handoffSteps"]![1]!["approverId"] = "REVIEWER";
+        wrongCase.Metadata["form.settings"] = wrongCaseSettings.ToJsonString();
+        Reject(wrongCase, "unknown approver");
+        var future = Copy();
+        var futureSettings = JsonNode.Parse(future.Metadata["form.settings"])!;
+        futureSettings["approverAssignmentStageIds"]!["reviewer"] = "finish";
+        future.Metadata["form.settings"] = futureSettings.ToJsonString();
+        Reject(future, "prior handoff stage");
+        var duplicate = Copy();
+        var duplicateSettings = JsonNode.Parse(duplicate.Metadata["form.settings"])!;
+        var repeated = duplicateSettings["handoffSteps"]![1]!.DeepClone();
+        repeated["id"] = "second-review";
+        duplicateSettings["handoffSteps"]!.AsArray().Add(repeated);
+        duplicate.Metadata["form.settings"] = duplicateSettings.ToJsonString();
+        Reject(duplicate, "more than one stage");
+        var duplicateDefinitions = Copy();
+        duplicateDefinitions.Metadata["approvers"] = "[{\"id\":\"reviewer\"},{\"id\":\"REVIEWER\"}]";
+        Reject(duplicateDefinitions, "duplicate approver identifier");
+        var absent = Copy();
+        absent.Metadata.Remove("approvers");
+        Reject(absent, "require configured approvers");
+        var duplicateReference = Copy();
+        var duplicateReferenceSettings = JsonNode.Parse(duplicateReference.Metadata["form.settings"])!;
+        duplicateReferenceSettings["handoffSteps"]![1]!["ApproverId"] = "reviewer";
+        duplicateReference.Metadata["form.settings"] = duplicateReferenceSettings.ToJsonString();
+        Reject(duplicateReference, "must reference a configured approver");
+    }
+
+    private static async Task TestConditionalHandoffAsync(FormsApplicationService app, FakeRepository repo, MutableUserContext users, IFormDefinitionSerializer serializer)
+    {
+        var settings = JsonSerializer.Serialize(new
+        {
+            templatedFormEnabled = true,
+            handoffSteps = new object[]
+            {
+                new { id = "start", name = "Start" },
+                new { id = "middle", name = "Middle", condition = new { join = 0, rules = new[] { new { fieldId = "category", @operator = 0, value = "yes" } } } },
+                new { id = "end", name = "End", condition = new { join = 0, rules = new[] { new { fieldId = "category", @operator = 0, value = "yes" } } } }
+            }
+        });
+        var middle = Field("middleAnswer", "Step:middle");
+        middle.Required = true;
+        var middleDuration = Field("middleDuration", "Step:middle");
+        middleDuration.Kind = FormFieldKind.Duration;
+        middleDuration.Required = true;
+        var definition = new FormDefinition
+        {
+            Metadata = { ["form.settings"] = settings },
+            Sections = [new FormSectionDefinition { Fields = [Field("category", "Any"), middle, middleDuration] }]
+        };
+        var form = new FormAggregate { Publication = { AccessMode = FormAccessMode.Authenticated } };
+        form.Versions.Add(new FormVersionRecord { VersionNumber = 1, DefinitionJson = serializer.Serialize(definition) });
+        await repo.SaveFormAsync(form);
+        users.Email = "origin@example.com";
+        var skipped = await app.SaveDraftSubmissionAsync(form.Id, new() { StartNew = true, Answers = new() { ["category"] = "no" } });
+        await Throws(() => app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = skipped.Id, RecipientEmail = "other@example.com" }), "No transfer is allowed when all later stages are skipped");
+        var submitted = await app.SubmitEntryAsync(form.Id, new() { DraftEntryId = skipped.Id });
+        Check(submitted.Status == EntryStatus.Submitted && submitted.Answers["__handoff.stepId"] == "start", "The last active stage submits without answers belonging to skipped stages");
+
+        var included = await app.SaveDraftSubmissionAsync(form.Id, new() { StartNew = true, Answers = new() { ["category"] = "yes" } });
+        await Throws(() => app.SubmitEntryAsync(form.Id, new() { DraftEntryId = included.Id }), "Submission cannot bypass an active stage");
+        var transferred = await app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = included.Id, RecipientEmail = "middle@example.com" });
+        Check(transferred.Answers["__handoff.stepId"] == "middle", "A matching condition routes to its stage");
+        users.Email = "middle@example.com";
+        await Throws(() => app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = included.Id, RecipientEmail = "end@example.com" }), "An active stage's required fields remain enforced");
+        await app.SaveDraftSubmissionAsync(form.Id, new() { DraftEntryId = included.Id, Answers = new() { ["middleAnswer"] = "complete", ["middleDuration"] = "{\"start\":\"2020-01-01\",\"end\":\"2020-02-01\"}" } });
+        transferred = await app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = included.Id, RecipientEmail = "end@example.com" });
+        Check(transferred.Answers["__handoff.stepId"] == "end", "The next matching stage is reached after completion");
+        users.Email = "end@example.com";
+        submitted = await app.SubmitEntryAsync(form.Id, new() { DraftEntryId = included.Id });
+        Check(submitted.Status == EntryStatus.Submitted && submitted.Answers["middleAnswer"] == "complete", "An included route submits after all active stages");
+
+        var changed = serializer.Deserialize(form.Versions[0].DefinitionJson);
+        var changedSettings = JsonNode.Parse(changed.Metadata["form.settings"])!;
+        changedSettings["handoffSteps"]![2]!["condition"] = null;
+        changed.Metadata["form.settings"] = changedSettings.ToJsonString();
+        form.Versions.Add(new FormVersionRecord { VersionNumber = 2, DefinitionJson = serializer.Serialize(changed) });
+        await repo.SaveFormAsync(form);
+        users.Email = "origin@example.com";
+        var branch = await app.SaveDraftSubmissionAsync(form.Id, new() { StartNew = true, Answers = new() { ["category"] = "no" } });
+        transferred = await app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = branch.Id, RecipientEmail = "end@example.com" });
+        Check(transferred.Answers["__handoff.stepId"] == "end" && !transferred.Answers.ContainsKey("__handoff.assignment.middle.email"), "Nonmatching intermediate stage is skipped while the next active stage is assigned");
+        users.Email = "end@example.com";
+        await app.SaveDraftSubmissionAsync(form.Id, new() { DraftEntryId = branch.Id, Answers = new() { ["category"] = "yes" } });
+        await Throws(() => app.SubmitEntryAsync(form.Id, new() { DraftEntryId = branch.Id }), "Submission cannot bypass an earlier stage that became active");
+        Check((await repo.GetEntryAsync(branch.Id))!.Status == EntryStatus.Draft, "Blocked submission preserves the draft");
+        var advancingDefinition = serializer.Deserialize(form.Versions[1].DefinitionJson);
+        var advancingSettings = JsonNode.Parse(advancingDefinition.Metadata["form.settings"])!;
+        advancingSettings["handoffSteps"]!.AsArray().Add(JsonNode.Parse("{\"id\":\"tail\",\"name\":\"Tail\"}"));
+        advancingDefinition.Metadata["form.settings"] = advancingSettings.ToJsonString();
+        var advancingForm = new FormAggregate { Publication = { AccessMode = FormAccessMode.Authenticated } };
+        advancingForm.Versions.Add(new FormVersionRecord { VersionNumber = 1, DefinitionJson = serializer.Serialize(advancingDefinition) });
+        await repo.SaveFormAsync(advancingForm);
+        users.Email = "origin@example.com";
+        var advancingDraft = await app.SaveDraftSubmissionAsync(advancingForm.Id, new() { StartNew = true, Answers = new() { ["category"] = "no" } });
+        await app.TransferDraftSubmissionAsync(advancingForm.Id, new() { DraftEntryId = advancingDraft.Id, RecipientEmail = "end@example.com" });
+        users.Email = "end@example.com";
+        await app.SaveDraftSubmissionAsync(advancingForm.Id, new() { DraftEntryId = advancingDraft.Id, Answers = new() { ["category"] = "yes" } });
+        await Throws(() => app.TransferDraftSubmissionAsync(advancingForm.Id, new() { DraftEntryId = advancingDraft.Id, RecipientEmail = "tail@example.com" }), "Forward transfer cannot bypass an earlier stage that became active");
+        Check((await repo.GetEntryAsync(advancingDraft.Id))!.SubmittedByEmail == "end@example.com", "Blocked advance preserves draft ownership");
+        var returned = await app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = branch.Id, TargetStageId = "start", RecipientEmail = "origin@example.com" });
+        Check(!returned.Answers.ContainsKey("__handoff.assignment.end.email"), "Returning clears later stage assignments");
+        users.Email = "origin@example.com";
+        await app.SaveDraftSubmissionAsync(form.Id, new() { DraftEntryId = branch.Id, Answers = new() { ["category"] = "yes" } });
+        transferred = await app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = branch.Id, RecipientEmail = "middle@example.com" });
+        Check(transferred.Answers["__handoff.stepId"] == "middle", "Stage conditions are reevaluated after a return and answer change");
+        users.Email = "middle@example.com";
+        var nextDefinition = serializer.Deserialize(form.Versions[1].DefinitionJson);
+        var nextSettings = JsonNode.Parse(nextDefinition.Metadata["form.settings"])!;
+        nextSettings["handoffSteps"]![1]!["condition"]!["rules"]![0]!["value"] = "different";
+        nextDefinition.Metadata["form.settings"] = nextSettings.ToJsonString();
+        form.Versions.Add(new FormVersionRecord { VersionNumber = 3, DefinitionJson = serializer.Serialize(nextDefinition) });
+        await repo.SaveFormAsync(form);
+        var upgrade = await app.UpgradeHandoffDraftAsync(form.Id, branch.Id, form.Versions[2].Id);
+        Check(upgrade.Draft is null && upgrade.IncompatibilityReason?.Contains("conditions", StringComparison.Ordinal) == true, "Changed conditions block upgrading a routed draft");
+
+        var malformed = serializer.Deserialize(form.Versions[0].DefinitionJson);
+        var node = JsonNode.Parse(malformed.Metadata["form.settings"])!;
+        node["handoffSteps"]![1]!["condition"]!["rules"]![0]!["fieldId"] = "missing";
+        malformed.Metadata["form.settings"] = node.ToJsonString();
+        var badForm = new FormAggregate { Publication = { AccessMode = FormAccessMode.Authenticated } };
+        badForm.Versions.Add(new FormVersionRecord { VersionNumber = 1, DefinitionJson = serializer.Serialize(malformed) });
+        await repo.SaveFormAsync(badForm);
+        users.Email = "origin@example.com";
+        var badDraft = await app.SaveDraftSubmissionAsync(badForm.Id, new() { Answers = new() { ["category"] = "no" } });
+        await Throws(() => app.SubmitEntryAsync(badForm.Id, new() { DraftEntryId = badDraft.Id }), "An invalid condition cannot silently skip a stage");
+    }
+
+    private static async Task TestStageApproverAssignmentAsync(FormsApplicationService app, FakeRepository repo, MutableUserContext users, IFormDefinitionSerializer serializer)
+    {
+        var definition = new FormDefinition
+        {
+            Metadata =
+            {
+                ["approvers"] = "[{\"id\":\"review\",\"label\":\"Review\",\"approverEmail\":\"fixed@example.com\",\"approvalTiming\":\"BeforeSubmission\"}]",
+                ["form.settings"] = "{\"templatedFormEnabled\":true,\"handoffSteps\":[{\"id\":\"start\",\"name\":\"Start\"},{\"id\":\"end\",\"name\":\"End\"}],\"approverAssignmentStageIds\":{\"review\":\"start\"}}"
+            },
+            Sections = [new FormSectionDefinition { Fields = [Field("answer", "Any")] }]
+        };
+        var form = new FormAggregate { Publication = { AccessMode = FormAccessMode.Authenticated } };
+        form.Versions.Add(new FormVersionRecord { VersionNumber = 1, DefinitionJson = serializer.Serialize(definition) });
+        await repo.SaveFormAsync(form);
+        users.Email = "origin@example.com";
+        var draft = await app.SaveDraftSubmissionAsync(form.Id, new() { Answers = new() { ["__handoff.assignment.start.email"] = "spoof@example.com", ["answer"] = "one" } });
+        Check(draft.Answers["__handoff.assignment.start.email"] == "origin@example.com", "Initial assignment is server controlled");
+        var firstAssignment = HandoffAssignments.Find(draft.Answers, "start", "start");
+        Check(firstAssignment?.Email == "origin@example.com" && firstAssignment?.Name == "origin@example.com", "The recorded stage participant can be suggested for returns");
+        var legacyAnswers = new Dictionary<string, string?> { ["__templated.initiatorEmail"] = "legacy@example.com", ["__templated.initiatorName"] = "Legacy Owner" };
+        var legacyAssignment = HandoffAssignments.Find(legacyAnswers, "start", "start");
+        Check(legacyAssignment?.Email == "legacy@example.com" && legacyAssignment?.Name == "Legacy Owner" && HandoffAssignments.Find(legacyAnswers, "end", "start") is null, "Legacy initiator fallback applies only to the first stage");
+        await app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = draft.Id, RecipientEmail = "final@example.com" });
+        users.Email = "final@example.com";
+        var pending = await app.SubmitEntryAsync(form.Id, new() { DraftEntryId = draft.Id, Answers = new() { ["__handoff.assignment.start.email"] = "spoof@example.com" }, Approvers = [new() { Id = "review", Email = "spoof@example.com" }] });
+        Check(pending.ApprovalSteps.Single().ApproverEmail == "origin@example.com", "Approver uses the trusted earlier stage assignee rather than fixed or supplied email");
+        users.Email = "fixed@example.com";
+        await Throws(() => app.ApproveStepAsync(draft.Id, pending.ApprovalSteps.Single().Id, ""), "Fixed employee cannot act on a dynamically assigned approval");
+        users.Email = "origin@example.com";
+        var returned = await app.RejectDraftApprovalAsync(draft.Id, pending.ApprovalSteps.Single().Id, new() { Reason = "Revise", TargetStageId = "start", RecipientEmail = "replacement@example.com" });
+        Check(returned.Answers["__handoff.assignment.start.email"] == "replacement@example.com", "Returning a draft updates the stage assignment");
+        users.Email = "replacement@example.com";
+        await app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = draft.Id, RecipientEmail = "final@example.com" });
+        users.Email = "final@example.com";
+        pending = await app.SubmitEntryAsync(form.Id, new() { DraftEntryId = draft.Id });
+        Check(pending.ApprovalSteps.Single().ApproverEmail == "replacement@example.com", "Reapproval uses the replacement stage participant");
+        users.Email = "origin@example.com";
+        await Throws(() => app.ApproveStepAsync(draft.Id, pending.ApprovalSteps.Single().Id, ""), "Former stage participant cannot approve after reassignment");
+        users.Email = "replacement@example.com";
+        var approved = await app.ApproveStepAsync(draft.Id, pending.ApprovalSteps.Single().Id, "");
+        Check(approved.Status == EntryStatus.Draft, "The assigned stage participant can approve");
+
+        users.Email = "other-origin@example.com";
+        var returnDraft = await app.SaveDraftSubmissionAsync(form.Id, new() { StartNew = true });
+        await app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = returnDraft.Id, RecipientEmail = "other-final@example.com" });
+        users.Email = "other-final@example.com";
+        var returnPending = await app.SubmitEntryAsync(form.Id, new() { DraftEntryId = returnDraft.Id });
+        users.Email = "other-origin@example.com";
+        var returnApproved = await app.ApproveStepAsync(returnDraft.Id, returnPending.ApprovalSteps.Single().Id, "");
+        users.Email = "other-final@example.com";
+        var returnedAfterApproval = await app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = returnApproved.Id, TargetStageId = "start", RecipientEmail = "other-origin@example.com" });
+        Check(returnedAfterApproval.ApprovalSteps.Single().Status == ApprovalStepStatus.Pending && returnedAfterApproval.ApprovalAuditTrail.Any(audit => audit.Action == ApprovalAuditAction.StepApproved), "Returning a draft invalidates completed approvals without losing audit history");
+
+        var updatedDefinition = serializer.Deserialize(form.Versions[0].DefinitionJson);
+        var settings = JsonNode.Parse(updatedDefinition.Metadata["form.settings"])!.AsObject();
+        settings["approverAssignmentStageIds"]!["review"] = "end";
+        updatedDefinition.Metadata["form.settings"] = settings.ToJsonString();
+        form.Versions.Add(new FormVersionRecord { VersionNumber = 2, DefinitionJson = serializer.Serialize(updatedDefinition) });
+        await repo.SaveFormAsync(form);
+        users.Email = "final@example.com";
+        var upgrade = await app.UpgradeHandoffDraftAsync(form.Id, approved.Id, form.Versions[1].Id);
+        Check(upgrade.Draft is null && upgrade.IncompatibilityReason?.Contains("Approval routing changed", StringComparison.Ordinal) == true,
+            "Changing the assignment source prevents carrying a signed approval into a newer version");
+
+        users.Email = "new-origin@example.com";
+        var futureDraft = await app.SaveDraftSubmissionAsync(form.Id, new() { StartNew = true });
+        Check(futureDraft.ApprovalSteps.Count == 0, "A draft can be saved before its assigned future stage is reached");
+        await app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = futureDraft.Id, RecipientEmail = "new-final@example.com" });
+        users.Email = "new-final@example.com";
+        var futurePending = await app.SubmitEntryAsync(form.Id, new() { DraftEntryId = futureDraft.Id });
+        Check(futurePending.ApprovalSteps.Single().ApproverEmail == "new-final@example.com", "A later handoff participant is resolved when the draft reaches approval");
+
+        var missing = new EntryRecord { FormId = form.Id, FormVersionId = form.Versions[1].Id, Status = EntryStatus.Draft, SubmittedByEmail = users.Email, Answers = new() { ["__handoff.stepId"] = "end" } };
+        await repo.SaveEntryAsync(missing);
+        await Throws(() => app.SubmitEntryAsync(form.Id, new() { DraftEntryId = missing.Id }), "Submission cannot skip an approval whose stage assignment is missing");
+        Check((await repo.GetEntryAsync(missing.Id))!.Status == EntryStatus.Draft, "Missing stage assignment leaves the draft unchanged");
+    }
+
     private static async Task TestDraftUpgradeAsync(FormsApplicationService app, FakeRepository repo, MutableUserContext users, IFormDefinitionSerializer serializer)
     {
         var original = new FormDefinition
@@ -435,6 +802,103 @@ internal static class HandoffRegressionTests
         Check(fresh.Id != draft.Id && fresh.FormVersionId == v6.Id && fresh.Answers["__handoff.stepId"] == "two" && !fresh.Answers.ContainsKey("first") && fresh.Files.Count == 0, "Restart creates a separate empty first-stage draft");
         loaded = (await repo.GetEntryAsync(draft.Id))!;
         Check(loaded.FormVersionId == v3.Id && loaded.Answers["first"] == "answer" && loaded.Files.Count == 1, "Restart leaves original draft intact");
+    }
+
+    private static async Task TestApprovalReturnOrderAsync(FormsApplicationService app, FakeRepository repo, MutableUserContext users, IFormDefinitionSerializer serializer)
+    {
+        var condition = new VisibilityConditionDefinition
+        {
+            Rules = [new VisibilityRuleDefinition { FieldId = "route", Operator = VisibilityRuleOperator.Equals, Value = "yes" }]
+        };
+        var definition = new FormDefinition
+        {
+            Metadata =
+            {
+                ["approvers"] = JsonSerializer.Serialize(new[] { new { id = "review", label = "Review", approverEmail = "reviewer@example.com", approvalTiming = "BeforeSubmission" } }),
+                ["form.settings"] = JsonSerializer.Serialize(new
+                {
+                    templatedFormEnabled = true,
+                    handoffSteps = new object[]
+                    {
+                        new { id = "first", name = "First" },
+                        new { id = "current", name = "Current" },
+                        new { id = "future", name = "Future", condition }
+                    }
+                })
+            },
+            Sections = [new FormSectionDefinition { Fields = [Field("route", "Any")] }]
+        };
+        var form = new FormAggregate { Publication = { AccessMode = FormAccessMode.Authenticated } };
+        form.Versions.Add(new FormVersionRecord { VersionNumber = 1, DefinitionJson = serializer.Serialize(definition) });
+        await repo.SaveFormAsync(form);
+        users.Email = "first@example.com";
+        var draft = await app.SaveDraftSubmissionAsync(form.Id, new() { StartNew = true, Answers = new() { ["route"] = "no" } });
+        await app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = draft.Id, RecipientEmail = "current@example.com" });
+        users.Email = "current@example.com";
+        var entry = await app.SubmitEntryAsync(form.Id, new() { DraftEntryId = draft.Id });
+        Check(entry.Status == EntryStatus.NeedsApproval && entry.Answers["__handoff.stepId"] == "current", "A skipped future handoff allows the current participant to request approval");
+        var step = entry.ApprovalSteps.Single();
+        users.Email = "reviewer@example.com";
+        var request = new RejectDraftApprovalRequest { Reason = "Revise", TargetStageId = "future", RecipientEmail = "future@example.com" };
+        await Throws(() => app.RejectDraftApprovalAsync(entry.Id, step.Id, request), "Approval return cannot jump to a future handoff stage");
+        var persisted = (await repo.GetEntryAsync(entry.Id))!;
+        Check(persisted.Status == EntryStatus.NeedsApproval && persisted.Answers["__handoff.stepId"] == "current" &&
+              persisted.ApprovalSteps.Single().Status == ApprovalStepStatus.Pending && persisted.ApprovalAuditTrail.Count == 0,
+            "An invalid return leaves the pending approval and draft unchanged");
+        request.TargetStageId = "current";
+        request.RecipientEmail = "current@example.com";
+        var returned = await app.RejectDraftApprovalAsync(entry.Id, step.Id, request);
+        Check(returned.Status == EntryStatus.Draft && returned.Answers["__handoff.stepId"] == "current" && returned.SubmittedByEmail == "current@example.com",
+            "Approval can return to the current handoff stage");
+
+        var invalidStep = new ApprovalStepRecord { ApproverId = "review", ApproverEmail = users.Email, IsPreSubmission = true };
+        var invalidEntry = new EntryRecord
+        {
+            FormId = form.Id,
+            FormVersionId = form.Versions[0].Id,
+            Status = EntryStatus.NeedsApproval,
+            SubmittedByEmail = "current@example.com",
+            ApprovalSteps = [invalidStep]
+        };
+        await repo.SaveEntryAsync(invalidEntry);
+        request.TargetStageId = "first";
+        await Throws(() => app.RejectDraftApprovalAsync(invalidEntry.Id, invalidStep.Id, request), "Approval return requires a valid recorded handoff stage");
+        Check((await repo.GetEntryAsync(invalidEntry.Id))!.Status == EntryStatus.NeedsApproval,
+            "A draft with no recorded stage remains pending");
+    }
+
+    private static void TestOrderedStageSelection(IConditionEvaluator evaluator)
+    {
+        var condition = new VisibilityConditionDefinition
+        {
+            Rules = [new VisibilityRuleDefinition { FieldId = "route", Operator = VisibilityRuleOperator.Equals, Value = "review" }]
+        };
+        List<WorkflowStageDefinition> stages =
+        [
+            new() { Id = "start", Type = WorkflowStageType.Handoff },
+            new() { Id = "review", Type = WorkflowStageType.Approver, Condition = condition },
+            new() { Id = "finish", Type = WorkflowStageType.Handoff }
+        ];
+        var answers = new Dictionary<string, string?> { ["route"] = "review" };
+        Check(WorkflowStageRouter.FindNext(stages, "start", answers, evaluator) == stages[1], "Next applicable stage can be an approver between handoffs");
+        Check(WorkflowStageRouter.FindNext(stages, "review", answers, evaluator) == stages[2], "Next stage after an approver is the following handoff");
+        answers["route"] = "skip";
+        Check(WorkflowStageRouter.FindNext(stages, "start", answers, evaluator) == stages[2], "Nonmatching approver stage is skipped");
+        Check(WorkflowStageRouter.FindNext(stages, "finish", answers, evaluator) is null, "Final stage has no successor");
+        Check(stages[1].Condition == condition && stages[1].Type == WorkflowStageType.Approver, "Selecting a stage does not mutate the workflow");
+        try
+        {
+            WorkflowStageRouter.FindNext(stages, "missing", answers, evaluator);
+            throw new Exception("A missing current stage was accepted.");
+        }
+        catch (InvalidOperationException) { }
+        stages.Add(new WorkflowStageDefinition { Id = "START" });
+        try
+        {
+            WorkflowStageRouter.FindNext(stages, "start", answers, evaluator);
+            throw new Exception("Duplicate stage identifiers were accepted.");
+        }
+        catch (InvalidOperationException) { }
     }
 
     private static FormFieldDefinition Field(string id, string editableBy) => new() { Id = id, Label = id, Metadata = { ["field.settings"] = $"{{\"editableBy\":\"{editableBy}\"}}" } };

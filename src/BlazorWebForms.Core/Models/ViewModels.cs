@@ -101,6 +101,8 @@ public sealed class TransferDraftSubmissionRequest
     public Guid DraftEntryId { get; set; }
     public string RecipientEmail { get; set; } = string.Empty;
     public string RecipientDisplayName { get; set; } = string.Empty;
+    /// <summary>Optional prior stage to return to; omitted for the next stage.</summary>
+    public string? TargetStageId { get; set; }
 }
 
 public enum HandoffNotificationOutcome { Sent, Disabled, Unknown, Failed }

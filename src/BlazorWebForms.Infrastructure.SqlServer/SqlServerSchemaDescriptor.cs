@@ -78,6 +78,7 @@ public sealed class SqlServerSchemaDescriptor(BlazorWebFormsSqlServerOptions opt
             [EntryId] UNIQUEIDENTIFIER NOT NULL,
             [Order] INT NOT NULL,
             [ApproverId] NVARCHAR(256) NOT NULL,
+            [WorkflowStageId] NVARCHAR(MAX) NULL,
             [ApproverName] NVARCHAR(MAX) NOT NULL,
             [ApproverEmail] NVARCHAR(MAX) NOT NULL,
             [AcceptorMode] INT NOT NULL CONSTRAINT [DF_ApprovalSteps_AcceptorMode] DEFAULT(0),

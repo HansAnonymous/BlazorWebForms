@@ -187,6 +187,8 @@ public sealed class ApprovalStepRecord
 {
     public Guid Id { get; set; } = Guid.NewGuid();
     public int Order { get; set; }
+    /// <summary>Ordered workflow stage ID, or null for a legacy approval step.</summary>
+    public string? WorkflowStageId { get; set; }
     /// <summary>Primary approver identifier. Used when <see cref="AcceptorMode"/> is <see cref="ApprovalStepAcceptorMode.Single"/>.</summary>
     public string ApproverId { get; set; } = string.Empty;
     public string ApproverName { get; set; } = string.Empty;

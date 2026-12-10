@@ -22,6 +22,53 @@ namespace BlazorWebForms.Infrastructure.SqlServer.Migrations
 
             SqlServerModelBuilderExtensions.UseIdentityColumns(modelBuilder);
 
+            modelBuilder.Entity("BlazorWebForms.Infrastructure.SqlServer.ApprovalAuditEventEntity", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("Action")
+                        .HasColumnType("int");
+
+                    b.Property<string>("ActorDisplayName")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("nvarchar(256)");
+
+                    b.Property<Guid>("ActorUserId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid?>("ApprovalStepId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("CorrelationId")
+                        .HasMaxLength(128)
+                        .HasColumnType("nvarchar(128)");
+
+                    b.Property<Guid>("EntryId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTimeOffset>("OccurredUtc")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<string>("Reason")
+                        .HasMaxLength(2000)
+                        .HasColumnType("nvarchar(2000)");
+
+                    b.Property<string>("Signature")
+                        .HasMaxLength(1024)
+                        .HasColumnType("nvarchar(1024)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("EntryId", "Action");
+
+                    b.HasIndex("EntryId", "OccurredUtc");
+
+                    b.ToTable("ApprovalAuditEvents", (string)null);
+                });
+
             modelBuilder.Entity("BlazorWebForms.Infrastructure.SqlServer.ApprovalStepEntity", b =>
                 {
                     b.Property<Guid>("Id")
@@ -30,8 +77,10 @@ namespace BlazorWebForms.Infrastructure.SqlServer.Migrations
 
                     b.Property<string>("ApproverId")
                         .IsRequired()
-                        .HasMaxLength(256)
-                        .HasColumnType("nvarchar(256)");
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<string>("WorkflowStageId")
+                        .HasColumnType("nvarchar(max)");
 
                     b.Property<string>("ApproverEmail")
                         .IsRequired()
@@ -91,8 +140,6 @@ namespace BlazorWebForms.Infrastructure.SqlServer.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("EntryId");
-
                     b.HasIndex("EntryId", "Order")
                         .IsUnique();
 
@@ -118,6 +165,8 @@ namespace BlazorWebForms.Infrastructure.SqlServer.Migrations
                         .HasColumnType("uniqueidentifier");
 
                     b.Property<byte[]>("RowVersion")
+                        .IsRequired()
+                        .IsConcurrencyToken()
                         .ValueGeneratedOnAddOrUpdate()
                         .HasColumnType("rowversion");
 
@@ -190,8 +239,6 @@ namespace BlazorWebForms.Infrastructure.SqlServer.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("EntryId");
-
                     b.HasIndex("EntryId", "RevisionNumber")
                         .IsUnique();
 
@@ -230,6 +277,22 @@ namespace BlazorWebForms.Infrastructure.SqlServer.Migrations
                         .HasMaxLength(512)
                         .HasColumnType("nvarchar(512)");
 
+                    b.Property<int>("RevisionNumber")
+                        .HasColumnType("int");
+
+                    b.Property<string>("Sha256")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.Property<string>("UploadedByEmail")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("nvarchar(256)");
+
+                    b.Property<Guid>("UploadedByUserId")
+                        .HasColumnType("uniqueidentifier");
+
                     b.Property<DateTimeOffset>("UploadedUtc")
                         .HasColumnType("datetimeoffset");
 
@@ -238,6 +301,9 @@ namespace BlazorWebForms.Infrastructure.SqlServer.Migrations
                     b.HasIndex("EntryId");
 
                     b.HasIndex("EntryId", "FieldId");
+
+                    b.HasIndex("RelativePath")
+                        .IsUnique();
 
                     b.ToTable("EntryFiles", (string)null);
                 });
@@ -260,8 +326,6 @@ namespace BlazorWebForms.Infrastructure.SqlServer.Migrations
                         .HasColumnType("nvarchar(450)");
 
                     b.HasKey("Id");
-
-                    b.HasIndex("EntryId");
 
                     b.HasIndex("EntryId", "Key");
 
@@ -295,11 +359,13 @@ namespace BlazorWebForms.Infrastructure.SqlServer.Migrations
 
                     b.Property<string>("Key")
                         .IsRequired()
-                        .HasColumnType("nvarchar(max)");
+                        .HasMaxLength(100)
+                        .HasColumnType("nvarchar(100)");
 
                     b.Property<string>("Name")
                         .IsRequired()
-                        .HasColumnType("nvarchar(max)");
+                        .HasMaxLength(100)
+                        .HasColumnType("nvarchar(100)");
 
                     b.Property<Guid>("OwnerUserId")
                         .HasColumnType("uniqueidentifier");
@@ -340,7 +406,11 @@ namespace BlazorWebForms.Infrastructure.SqlServer.Migrations
 
                     b.Property<string>("PublicationDomain")
                         .IsRequired()
-                        .HasColumnType("nvarchar(max)");
+                        .HasMaxLength(40)
+                        .HasColumnType("nvarchar(40)");
+
+                    b.Property<int>("PublicationEditMode")
+                        .HasColumnType("int");
 
                     b.Property<int?>("PublicationMaxSubmissions")
                         .HasColumnType("int");
@@ -361,9 +431,12 @@ namespace BlazorWebForms.Infrastructure.SqlServer.Migrations
 
                     b.Property<string>("PublicationSlug")
                         .IsRequired()
-                        .HasColumnType("nvarchar(max)");
+                        .HasMaxLength(50)
+                        .HasColumnType("nvarchar(50)");
 
                     b.Property<byte[]>("RowVersion")
+                        .IsRequired()
+                        .IsConcurrencyToken()
                         .ValueGeneratedOnAddOrUpdate()
                         .HasColumnType("rowversion");
 
@@ -452,7 +525,7 @@ namespace BlazorWebForms.Infrastructure.SqlServer.Migrations
 
                     b.Property<string>("Email")
                         .IsRequired()
-                        .HasColumnType("nvarchar(max)");
+                        .HasColumnType("nvarchar(450)");
 
                     b.Property<Guid>("FormId")
                         .HasColumnType("uniqueidentifier");
@@ -464,8 +537,6 @@ namespace BlazorWebForms.Infrastructure.SqlServer.Migrations
                         .HasColumnType("bit");
 
                     b.HasKey("Id");
-
-                    b.HasIndex("FormId");
 
                     b.HasIndex("FormId", "Email")
                         .IsUnique();
@@ -568,8 +639,6 @@ namespace BlazorWebForms.Infrastructure.SqlServer.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("FormId");
-
                     b.HasIndex("FormId", "UserId")
                         .IsUnique();
 
@@ -664,12 +733,21 @@ namespace BlazorWebForms.Infrastructure.SqlServer.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("FormId");
-
                     b.HasIndex("FormId", "VersionNumber")
                         .IsUnique();
 
                     b.ToTable("FormVersions", (string)null);
+                });
+
+            modelBuilder.Entity("BlazorWebForms.Infrastructure.SqlServer.ApprovalAuditEventEntity", b =>
+                {
+                    b.HasOne("BlazorWebForms.Infrastructure.SqlServer.EntryEntity", "Entry")
+                        .WithMany("ApprovalAuditTrail")
+                        .HasForeignKey("EntryId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Entry");
                 });
 
             modelBuilder.Entity("BlazorWebForms.Infrastructure.SqlServer.ApprovalStepEntity", b =>
@@ -806,6 +884,8 @@ namespace BlazorWebForms.Infrastructure.SqlServer.Migrations
 
             modelBuilder.Entity("BlazorWebForms.Infrastructure.SqlServer.EntryEntity", b =>
                 {
+                    b.Navigation("ApprovalAuditTrail");
+
                     b.Navigation("ApprovalSteps");
 
                     b.Navigation("Files");

@@ -1297,6 +1297,12 @@ var multiAttrForm = await app.SaveDraftAsync(new SaveDraftRequest
                                 Id = "memberHours",
                                 Label = "Hours per week",
                                 Kind = RepeatableColumnKind.Number
+                            },
+                            new RepeatableListColumnDefinition
+                            {
+                                Id = "memberNotes",
+                                Label = "Notes",
+                                Kind = RepeatableColumnKind.RichText
                             }
                         ]
                     }
@@ -1309,7 +1315,7 @@ var multiAttrForm = await app.SaveDraftAsync(new SaveDraftRequest
 var multiAttrVersion = await app.PublishAsync(multiAttrForm.Id);
 Assert(multiAttrVersion.VersionNumber == 1, "Multi-attribute RepeatableList form publishes successfully.");
 
-var multiAttrAnswerJson = """[{"memberName":"Alice","memberRole":"Engineer","memberHours":"40"},{"memberName":"Bob","memberRole":"Designer","memberHours":"32"}]""";
+var multiAttrAnswerJson = """[{"memberName":"Alice","memberRole":"Engineer","memberHours":"40","memberNotes":"<p><strong>Lead</strong></p><p><br></p>"},{"memberName":"Bob","memberRole":"Designer","memberHours":"32","memberNotes":"<p>Designer</p>"}]""";
 var multiAttrEntry = await app.SubmitEntryAsync(multiAttrForm.Id, new SubmitEntryRequest
 {
     Answers = new Dictionary<string, string?> { ["teamMembers"] = multiAttrAnswerJson }
@@ -1321,12 +1327,14 @@ var multiAttrDefinitionJson = serializer.Serialize(multiAttrForm.DraftDefinition
 var multiAttrRoundTrip = serializer.Deserialize(multiAttrDefinitionJson);
 var multiAttrField = multiAttrRoundTrip.Sections[0].Fields[0];
 Assert(multiAttrField.Kind == FormFieldKind.RepeatableList, "RepeatableList kind round-trips through serializer.");
-Assert(multiAttrField.RepeatableColumns.Count == 3, "RepeatableColumns round-trip through serializer.");
+Assert(multiAttrField.RepeatableColumns.Count == 4, "RepeatableColumns round-trip through serializer.");
 Assert(multiAttrField.RepeatableColumns[0].Id == "memberName", "RepeatableColumn id round-trips.");
 Assert(multiAttrField.RepeatableColumns[0].Label == "Name", "RepeatableColumn label round-trips.");
 Assert(multiAttrField.RepeatableColumns[0].Kind == RepeatableColumnKind.Text, "RepeatableColumn kind round-trips.");
 Assert(multiAttrField.RepeatableColumns[0].Required, "RepeatableColumn required flag round-trips.");
 Assert(multiAttrField.RepeatableColumns[2].Kind == RepeatableColumnKind.Number, "RepeatableColumn Number kind round-trips.");
+Assert(multiAttrField.RepeatableColumns[3].Kind == RepeatableColumnKind.RichText, "RepeatableColumn RichText kind round-trips.");
+Assert((int)RepeatableColumnKind.State == 7 && (int)RepeatableColumnKind.RichText == 8, "Existing repeatable column numeric values are unchanged.");
 
 // backward-compatible: RepeatableList with no columns still works
 var simpleRepeatableForm = await app.SaveDraftAsync(new SaveDraftRequest

@@ -46,7 +46,8 @@ public enum RepeatableColumnKind
     Checkbox,
     Select,
     Year,
-    State
+    State,
+    RichText
 }
 
 public enum PrefillSourceKind

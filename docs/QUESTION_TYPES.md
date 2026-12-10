@@ -448,6 +448,7 @@ A dynamic list where submitters can add, edit, and remove rows. Each row can be 
 |---|---|
 | `Text` | Single-line text input. |
 | `TextArea` | Multi-line text input. |
+| `RichText` | HTML rich-text input, stored as a string in the row object. |
 | `Number` | Numeric input. |
 | `Date` | Date picker. |
 | `Checkbox` | Boolean toggle. |
@@ -467,7 +468,7 @@ A dynamic list where submitters can add, edit, and remove rows. Each row can be 
 ["Task one", "Task two", "Task three"]
 ```
 
-**Multi-attribute (with columns):** JSON array of objects keyed by column `Id`.
+**Multi-attribute (with columns):** JSON array of objects keyed by column `Id`. A `RichText` column's value is an HTML string; other column values retain their existing formats.
 
 ```json
 [

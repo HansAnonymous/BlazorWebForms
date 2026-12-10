@@ -589,7 +589,11 @@ public sealed class FormsApplicationService(
             var steps = GetHandoffSteps(definition);
             answers[TemplatedInitiatorEmailKey] = request.SubmitterEmail.Trim();
             answers[TemplatedInitiatorNameKey] = string.IsNullOrWhiteSpace(request.SubmitterName) ? request.SubmitterEmail.Trim() : request.SubmitterName.Trim();
-            if (steps.Count > 0) answers[HandoffStepIdKey] = steps[0];
+            if (steps.Count > 0)
+            {
+                answers[HandoffStepIdKey] = steps[0];
+                SetStageAssignment(answers, steps[0], request.SubmitterEmail.Trim(), answers[TemplatedInitiatorNameKey]);
+            }
         }
 
         var entry = new EntryRecord
@@ -739,8 +743,9 @@ public sealed class FormsApplicationService(
             var actorRole = steps.Count > 0 ? ResolveHandoffStep(steps, draft?.Answers) : ResolveTemplatedActorRole(user, normalizedAnswers, draft?.Answers);
             if (steps.Count > 0)
             {
-                if (draft is null || !string.Equals(actorRole, steps[^1], StringComparison.Ordinal))
-                    throw new InvalidOperationException("Only the final handoff step can submit this form.");
+                if (draft is null || GetNextActiveHandoffStep(definition, steps, actorRole, normalizedAnswers) is not null)
+                    throw new InvalidOperationException("Only the final active handoff step can submit this form.");
+                EnsurePriorActiveHandoffStages(definition, steps, actorRole, normalizedAnswers);
                 normalizedAnswers[HandoffStepIdKey] = actorRole;
                 EnsureRequiredHandoffFields(definition, steps, actorRole, normalizedAnswers);
             }
@@ -758,7 +763,10 @@ public sealed class FormsApplicationService(
             StripReservedMetadata(normalizedAnswers);
         }
 
-        ValidateDurationAnswers(definition, normalizedAnswers);
+        if (templatedEnabled && steps.Count > 0)
+            ValidateDurationAnswers(definition, normalizedAnswers, ResolveHandoffStep(steps, draft?.Answers), steps);
+        else
+            ValidateDurationAnswers(definition, normalizedAnswers);
 
         var answersChanged = draft is not null &&
             (!AnswerSetsEqual(draft.Answers, normalizedAnswers) || SubmittedFilesChanged(draft.Files, request.Files, request.Answers));
@@ -930,7 +938,14 @@ public sealed class FormsApplicationService(
             EntryFileMapper.ApplyFileAnswers(normalizedAnswers, request.Files);
             ApplyFormulaFields(definition, normalizedAnswers);
             var actorRole = steps.Count > 0 ? ResolveHandoffStep(steps, isNewEntry ? null : entry.Answers) : ResolveTemplatedActorRole(user, normalizedAnswers, entry.Answers);
-            if (steps.Count > 0) normalizedAnswers[HandoffStepIdKey] = actorRole;
+            if (steps.Count > 0)
+            {
+                normalizedAnswers[HandoffStepIdKey] = actorRole;
+                if (isNewEntry || !normalizedAnswers.ContainsKey(StageAssignmentEmailKey(actorRole)))
+                    SetStageAssignment(normalizedAnswers, actorRole, user.Email, user.DisplayName);
+                if (!normalizedAnswers.ContainsKey(StageAssignmentEmailKey(steps[0])) && normalizedAnswers.TryGetValue(TemplatedInitiatorEmailKey, out var initiatorEmail))
+                    SetStageAssignment(normalizedAnswers, steps[0], initiatorEmail, normalizedAnswers.GetValueOrDefault(TemplatedInitiatorNameKey));
+            }
             EnforceTemplatedFieldPermissions(definition, actorRole, steps, normalizedAnswers, isNewEntry ? null : entry.Answers, request.Files);
             EnforceFileRemovalPermissions(definition, actorRole, steps, request.Answers, isNewEntry ? null : entry.Files);
         }
@@ -957,7 +972,7 @@ public sealed class FormsApplicationService(
         if (templatedEnabled) ApplyFormulaFields(definition, entry.Answers);
         entry.SearchIndex = SearchIndexBuilder.Build(definition, entry.Answers);
 
-        var draftApprovalSteps = BuildApprovalSteps(new SubmitEntryRequest { Approvers = request.Approvers }, definition, entry.Answers)
+        var draftApprovalSteps = BuildApprovalSteps(new SubmitEntryRequest { Approvers = request.Approvers }, definition, entry.Answers, allowUnassignedStage: true)
             .Where(step => step.IsPreSubmission)
             .ToList();
         PreserveApprovalDecisions(draftApprovalSteps, previousApprovalSteps, answersChanged);
@@ -1019,10 +1034,22 @@ public sealed class FormsApplicationService(
         var steps = GetHandoffSteps(definition);
         var currentStep = steps.Count > 0 ? ResolveHandoffStep(steps, draft.Answers) : null;
         var stepIndex = currentStep is null ? -1 : steps.IndexOf(currentStep);
-        if (steps.Count > 0 && stepIndex == steps.Count - 1)
-            throw new InvalidOperationException("The final handoff step cannot transfer this draft.");
-        if (steps.Count > 0) EnsureRequiredHandoffFields(definition, steps, currentStep!, draft.Answers);
-        ValidateDurationAnswers(definition, draft.Answers, currentStep ?? "Initiator", steps);
+        var returning = !string.IsNullOrWhiteSpace(request.TargetStageId);
+        var targetStep = returning ? request.TargetStageId : currentStep is null ? null : GetNextActiveHandoffStep(definition, steps, currentStep, draft.Answers);
+        var targetIndex = targetStep is null ? -1 : steps.IndexOf(targetStep);
+        if (returning && (steps.Count == 0 || targetIndex < 0 || targetIndex >= stepIndex))
+            throw new InvalidOperationException("The return stage must be a previous handoff stage.");
+        if (!returning && steps.Count > 0 && targetIndex < 0)
+            throw new InvalidOperationException("There are no further active handoff stages.");
+        if (!returning)
+        {
+            if (steps.Count > 0)
+            {
+                EnsurePriorActiveHandoffStages(definition, steps, currentStep!, draft.Answers);
+                EnsureRequiredHandoffFields(definition, steps, currentStep!, draft.Answers);
+            }
+            ValidateDurationAnswers(definition, draft.Answers, currentStep ?? "Initiator", steps);
+        }
 
         var recipientEmail = (request.RecipientEmail ?? string.Empty).Trim();
         if (string.IsNullOrWhiteSpace(recipientEmail) || !recipientEmail.Contains('@'))
@@ -1038,7 +1065,21 @@ public sealed class FormsApplicationService(
 
         draft.Answers ??= new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
         EnsureTemplatedInitiatorMetadata(draft.Answers, user);
-        if (steps.Count > 0) draft.Answers[HandoffStepIdKey] = steps[stepIndex + 1];
+        if (steps.Count > 0)
+        {
+            if (returning)
+            {
+                ClearStageAssignmentsAfter(draft.Answers, steps, targetIndex);
+                InvalidateDraftApprovals(draft);
+            }
+            else
+            {
+                foreach (var skipped in steps.Skip(stepIndex + 1).Take(targetIndex - stepIndex - 1))
+                    ClearStageAssignment(draft.Answers, skipped);
+            }
+            draft.Answers[HandoffStepIdKey] = steps[targetIndex];
+            SetStageAssignment(draft.Answers, steps[targetIndex], recipientEmail, request.RecipientDisplayName);
+        }
         draft.Answers[TemplatedRecipientEmailKey] = recipientEmail;
         draft.Answers["__templated.recipientName"] = string.IsNullOrWhiteSpace(request.RecipientDisplayName)
             ? recipientEmail
@@ -1352,8 +1393,13 @@ public sealed class FormsApplicationService(
             throw new InvalidOperationException("The return recipient must be different from the acting approver.");
         var templatedEnabled = IsTemplatedFormEnabled(definition);
         var steps = templatedEnabled ? GetHandoffSteps(definition) : [];
-        if (steps.Count > 0 && !steps.Contains(request.TargetStageId, StringComparer.Ordinal))
-            throw new InvalidOperationException("The selected return stage is not configured for this form.");
+        if (steps.Count > 0)
+        {
+            var currentStage = ResolveHandoffStep(steps, entry.Answers);
+            var targetIndex = steps.IndexOf(request.TargetStageId);
+            if (targetIndex < 0 || targetIndex > steps.IndexOf(currentStage))
+                throw new InvalidOperationException("The return stage must be the current or a previous handoff stage.");
+        }
         var expectedToken = entry.ConcurrencyToken?.ToArray();
         step.Status = ApprovalStepStatus.Rejected;
         step.RejectionReason = request.Reason.Trim();
@@ -1373,8 +1419,14 @@ public sealed class FormsApplicationService(
             entry.Answers[TemplatedRecipientEmailKey] = recipientEmail;
             entry.Answers["__templated.recipientName"] = string.IsNullOrWhiteSpace(request.RecipientDisplayName) ? recipientEmail : request.RecipientDisplayName.Trim();
             entry.Answers["__templated.handoffUtc"] = DateTimeOffset.UtcNow.ToString("O");
-            if (steps.Count > 0) entry.Answers[HandoffStepIdKey] = request.TargetStageId;
+            if (steps.Count > 0)
+            {
+                ClearStageAssignmentsAfter(entry.Answers, steps, steps.IndexOf(request.TargetStageId));
+                entry.Answers[HandoffStepIdKey] = request.TargetStageId;
+                SetStageAssignment(entry.Answers, request.TargetStageId, recipientEmail, request.RecipientDisplayName);
+            }
         }
+        InvalidateDraftApprovals(entry);
         entry.SubmittedByEmail = recipientEmail;
         entry.SubmittedBy = string.IsNullOrWhiteSpace(request.RecipientDisplayName) ? recipientEmail : request.RecipientDisplayName.Trim();
         entry.SubmittedUtc = DateTimeOffset.UtcNow;
@@ -2052,6 +2104,8 @@ public sealed class FormsApplicationService(
 
         ValidateLocalizationPayload(definition);
         SanitizeAndValidateBranding(definition.Branding);
+        if (IsTemplatedFormEnabled(definition))
+            GetHandoffSteps(definition);
 
         if (definition.Sections.Count == 0)
         {
@@ -2673,6 +2727,37 @@ public sealed class FormsApplicationService(
 
     private const string HandoffStepIdKey = "__handoff.stepId";
 
+    private static string StageAssignmentEmailKey(string stageId) => HandoffAssignments.EmailKey(stageId);
+    private static string StageAssignmentNameKey(string stageId) => HandoffAssignments.NameKey(stageId);
+
+    private static void SetStageAssignment(IDictionary<string, string?> answers, string stageId, string? email, string? name)
+    {
+        if (string.IsNullOrWhiteSpace(email)) throw new InvalidOperationException("A stage assignment requires an email address.");
+        answers[StageAssignmentEmailKey(stageId)] = email.Trim();
+        answers[StageAssignmentNameKey(stageId)] = string.IsNullOrWhiteSpace(name) ? email.Trim() : name.Trim();
+    }
+
+    private static void ClearStageAssignment(IDictionary<string, string?> answers, string stageId)
+    {
+        answers.Remove(StageAssignmentEmailKey(stageId));
+        answers.Remove(StageAssignmentNameKey(stageId));
+    }
+
+    private static void ClearStageAssignmentsAfter(IDictionary<string, string?> answers, IReadOnlyList<string> steps, int targetIndex)
+    {
+        foreach (var stage in steps.Skip(targetIndex + 1)) ClearStageAssignment(answers, stage);
+    }
+
+    private static void InvalidateDraftApprovals(EntryRecord entry)
+    {
+        foreach (var step in entry.ApprovalSteps.Where(step => step.IsPreSubmission && step.Status == ApprovalStepStatus.Approved))
+        {
+            step.Status = ApprovalStepStatus.Pending;
+            step.Signature = null;
+            step.CompletedUtc = null;
+        }
+    }
+
     private static bool IsReservedMetadata(string key) =>
         key.StartsWith("__handoff.", StringComparison.OrdinalIgnoreCase) || key.StartsWith("__templated.", StringComparison.OrdinalIgnoreCase);
 
@@ -2749,8 +2834,9 @@ public sealed class FormsApplicationService(
                 return "The handoff workflow is no longer available.";
             var oldSteps = GetHandoffSteps(previous);
             var newSteps = GetHandoffSteps(current);
-            if (!oldSteps.SequenceEqual(newSteps, StringComparer.Ordinal))
-                return "The handoff stages have changed.";
+            if (!oldSteps.SequenceEqual(newSteps, StringComparer.Ordinal) ||
+                !string.Equals(GetHandoffConditionsFingerprint(previous), GetHandoffConditionsFingerprint(current), StringComparison.Ordinal))
+                return "The handoff stages or their conditions have changed.";
             if (draft.ApprovalSteps.Any(step => step.Status == ApprovalStepStatus.Approved) &&
                 !string.Equals(GetApprovalConfigurationFingerprint(previous), GetApprovalConfigurationFingerprint(current), StringComparison.Ordinal))
                 return "Approval routing changed after a draft approval.";
@@ -2776,8 +2862,12 @@ public sealed class FormsApplicationService(
 
             if (oldSteps.Count > 0)
             {
+                var hasConditionalStages = ReadHandoffConditions(previous, oldSteps).Count > 0;
                 foreach (var completedStep in oldSteps.Take(oldSteps.IndexOf(actor)))
-                    EnsureRequiredHandoffFields(current, newSteps, completedStep, draft.Answers);
+                {
+                    if (!hasConditionalStages || draft.Answers.ContainsKey(StageAssignmentEmailKey(completedStep)))
+                        EnsureRequiredHandoffFields(current, newSteps, completedStep, draft.Answers);
+                }
             }
             else if (actor == "Recipient")
             {
@@ -2795,6 +2885,7 @@ public sealed class FormsApplicationService(
     {
         var approvers = definition.Metadata.GetValueOrDefault("approvers") ?? string.Empty;
         var conditions = string.Empty;
+        var assignments = string.Empty;
         if (definition.Metadata.TryGetValue(FormSettingsMetadataKey, out var settingsJson) && !string.IsNullOrWhiteSpace(settingsJson))
         {
             using var settings = JsonDocument.Parse(settingsJson);
@@ -2802,8 +2893,12 @@ public sealed class FormsApplicationService(
                  settings.RootElement.TryGetProperty("ApproverConditionsJson", out configuredConditions)) &&
                 configuredConditions.ValueKind == JsonValueKind.Object)
                 conditions = configuredConditions.GetRawText();
+            if ((settings.RootElement.TryGetProperty("approverAssignmentStageIds", out var configuredAssignments) ||
+                 settings.RootElement.TryGetProperty("ApproverAssignmentStageIds", out configuredAssignments)) &&
+                configuredAssignments.ValueKind == JsonValueKind.Object)
+                assignments = configuredAssignments.GetRawText();
         }
-        return $"{approvers}\n{conditions}";
+        return $"{approvers}\n{conditions}\n{assignments}";
     }
 
     private Dictionary<string, string?> PrepareWorkflowRevision(FormDefinition definition, EntryRecord entry, UserProfile user, IReadOnlyDictionary<string, string?> incoming)
@@ -2814,8 +2909,8 @@ public sealed class FormsApplicationService(
         RestoreReservedMetadata(entry.Answers, answers);
         ApplyFormulaFields(definition, answers);
         var actor = steps.Count > 0 ? ResolveHandoffStep(steps, entry.Answers) : ResolveTemplatedActorRole(user, answers, entry.Answers);
-        if ((steps.Count > 0 && actor != steps[^1]) || (steps.Count == 0 && actor != "Recipient"))
-            throw new InvalidOperationException("Only the final handoff recipient can revise this submission.");
+        if ((steps.Count > 0 && GetNextActiveHandoffStep(definition, steps, actor, answers) is not null) || (steps.Count == 0 && actor != "Recipient"))
+            throw new InvalidOperationException("Only the final active handoff recipient can revise this submission.");
         EnforceTemplatedFieldPermissions(definition, actor, steps, answers, entry.Answers, []);
         return answers;
     }
@@ -2824,6 +2919,7 @@ public sealed class FormsApplicationService(
     {
         if (definition.Sections.SelectMany(s => s.Fields).Any(f => IsReservedMetadata(f.Id)))
             throw new InvalidOperationException("Field IDs cannot use reserved handoff metadata prefixes.");
+        WorkflowStageReferenceValidator.Validate(definition);
         if (!definition.Metadata.TryGetValue(FormSettingsMetadataKey, out var json) || string.IsNullOrWhiteSpace(json)) return [];
         try
         {
@@ -2839,12 +2935,80 @@ public sealed class FormsApplicationService(
                     string.IsNullOrWhiteSpace(id.GetString()) || string.IsNullOrWhiteSpace(name.GetString()) ||
                     id.GetString() != id.GetString()!.Trim() || ids.Contains(id.GetString()!, StringComparer.OrdinalIgnoreCase))
                     throw new InvalidOperationException("Invalid handoff steps configuration.");
+                var typeProperties = step.EnumerateObject().Where(property => string.Equals(property.Name, "type", StringComparison.OrdinalIgnoreCase)).ToList();
+                if (typeProperties.Count > 1) throw new InvalidOperationException("Invalid workflow stage type.");
+                if (typeProperties.Count == 1)
+                {
+                    var type = typeProperties[0].Value;
+                    if (type.ValueKind != JsonValueKind.String ||
+                        !string.Equals(type.GetString(), nameof(WorkflowStageType.Handoff), StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (type.ValueKind == JsonValueKind.String && string.Equals(type.GetString(), nameof(WorkflowStageType.Approver), StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidOperationException("Approver workflow stages are not supported yet. Use the existing approval configuration.");
+                        throw new InvalidOperationException("Invalid workflow stage type.");
+                    }
+                }
                 ids.Add(id.GetString()!);
             }
             if (ids.Count < 2) throw new InvalidOperationException("At least two handoff steps are required.");
             return ids;
         }
         catch (JsonException ex) { throw new InvalidOperationException("Invalid handoff steps configuration.", ex); }
+    }
+
+    private static Dictionary<string, VisibilityConditionDefinition> ReadHandoffConditions(FormDefinition definition, IReadOnlyList<string> steps)
+    {
+        var result = new Dictionary<string, VisibilityConditionDefinition>(StringComparer.Ordinal);
+        if (!definition.Metadata.TryGetValue(FormSettingsMetadataKey, out var json) || string.IsNullOrWhiteSpace(json)) return result;
+        using var doc = JsonDocument.Parse(json);
+        if (!doc.RootElement.TryGetProperty("handoffSteps", out var array)) return result;
+        var fieldIds = definition.Sections.SelectMany(section => section.Fields).Select(field => field.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var stage in array.EnumerateArray())
+        {
+            var id = stage.GetProperty("id").GetString()!;
+            if (!stage.TryGetProperty("condition", out var element) || element.ValueKind == JsonValueKind.Null) continue;
+            var condition = JsonSerializer.Deserialize<VisibilityConditionDefinition>(element.GetRawText(), new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
+                ?? throw new InvalidOperationException("Invalid handoff routing condition.");
+            if (condition.Rules is null || !Enum.IsDefined(condition.Join) || condition.Rules.Any(rule => rule is null || !fieldIds.Contains(rule.FieldId) || !Enum.IsDefined(rule.Operator)))
+                throw new InvalidOperationException("Invalid handoff routing condition.");
+            if (condition.Rules.Count == 0) continue;
+            if (id == steps[0]) throw new InvalidOperationException("The first handoff stage cannot have a routing condition.");
+            result.Add(id, condition);
+        }
+        return result;
+    }
+
+    private static string GetHandoffConditionsFingerprint(FormDefinition definition)
+    {
+        var steps = GetHandoffSteps(definition);
+        return JsonSerializer.Serialize(ReadHandoffConditions(definition, steps));
+    }
+
+    private string? GetNextActiveHandoffStep(FormDefinition definition, IReadOnlyList<string> steps, string currentStep, IReadOnlyDictionary<string, string?> answers)
+    {
+        var conditions = ReadHandoffConditions(definition, steps);
+        var stages = steps.Select(id => new WorkflowStageDefinition
+        {
+            Id = id,
+            Condition = conditions.GetValueOrDefault(id)
+        }).ToList();
+        return WorkflowStageRouter.FindNext(stages, currentStep, answers, conditionEvaluator)?.Id;
+    }
+
+    private void EnsurePriorActiveHandoffStages(FormDefinition definition, IReadOnlyList<string> steps, string currentStep, IReadOnlyDictionary<string, string?> answers)
+    {
+        var conditions = ReadHandoffConditions(definition, steps);
+        if (conditions.Count == 0) return;
+        var currentIndex = steps.ToList().IndexOf(currentStep);
+        if (currentIndex < 0) throw new InvalidOperationException("The draft has an invalid handoff stage.");
+        foreach (var stage in steps.Take(currentIndex))
+        {
+            if (!conditions.TryGetValue(stage, out var condition) || !conditionEvaluator.IsVisible(condition, answers)) continue;
+            if (HandoffAssignments.Find(answers, stage, steps[0]) is null)
+                throw new InvalidOperationException($"An earlier handoff stage '{stage}' now applies. Return the draft to that stage before continuing.");
+            EnsureRequiredHandoffFields(definition, steps, stage, answers);
+            ValidateDurationAnswers(definition, answers, stage, steps);
+        }
     }
 
     private static string ResolveHandoffStep(List<string> steps, IReadOnlyDictionary<string, string?>? stored)
@@ -3044,14 +3208,19 @@ public sealed class FormsApplicationService(
         foreach (var step in configured)
         {
             var prior = previous.FirstOrDefault(candidate => candidate.IsPreSubmission == step.IsPreSubmission &&
+                string.Equals(candidate.WorkflowStageId, step.WorkflowStageId, StringComparison.Ordinal) &&
                 string.Equals(candidate.ApproverId, step.ApproverId, StringComparison.Ordinal));
             if (prior is null) continue;
-            if (!answersChanged && prior.Status == ApprovalStepStatus.Approved)
+            if (!answersChanged && prior.Status == ApprovalStepStatus.Approved &&
+                string.Equals(prior.ApproverEmail, step.ApproverEmail, StringComparison.OrdinalIgnoreCase))
             {
                 step.Id = prior.Id;
                 step.Status = prior.Status;
                 step.Signature = prior.Signature;
                 step.CompletedUtc = prior.CompletedUtc;
+                step.DelegatedToEmail = prior.DelegatedToEmail;
+                step.DelegatedToName = prior.DelegatedToName;
+                step.DelegatedUtc = prior.DelegatedUtc;
             }
             else
             {
@@ -3063,7 +3232,7 @@ public sealed class FormsApplicationService(
         }
     }
 
-    private List<ApproverInput> ResolveConfiguredApprovers(FormDefinition definition, IReadOnlyDictionary<string, string?> answers, IReadOnlyList<ApproverInput> requested)
+    private List<ApproverInput> ResolveConfiguredApprovers(FormDefinition definition, IReadOnlyDictionary<string, string?> answers, IReadOnlyList<ApproverInput> requested, bool allowUnassignedStage)
     {
         if (!definition.Metadata.TryGetValue("approvers", out var configuredJson) || string.IsNullOrWhiteSpace(configuredJson))
             return requested.Where(approver => !string.IsNullOrWhiteSpace(approver.Email)).ToList();
@@ -3074,6 +3243,7 @@ public sealed class FormsApplicationService(
         if (configuredDocument.RootElement.ValueKind != JsonValueKind.Array)
             throw new InvalidOperationException("Invalid approver configuration.");
         var conditions = ReadApproverConditions(definition);
+        var assignmentStages = ReadApproverAssignmentStages(definition);
         var result = new List<ApproverInput>();
         foreach (var item in configuredDocument.RootElement.EnumerateArray())
         {
@@ -3088,6 +3258,17 @@ public sealed class FormsApplicationService(
             var email = !string.IsNullOrWhiteSpace(configuredEmail)
                 ? configuredEmail
                 : !string.IsNullOrWhiteSpace(ReadJsonString(item, "employeeId")) ? string.Empty : supplied?.Email ?? string.Empty;
+            if (assignmentStages.TryGetValue(id, out var stageId))
+            {
+                if (!IsTemplatedFormEnabled(definition) || !GetHandoffSteps(definition).Contains(stageId, StringComparer.Ordinal))
+                    throw new InvalidOperationException("An approver references an invalid handoff stage.");
+                if (!answers.TryGetValue(StageAssignmentEmailKey(stageId), out email) || string.IsNullOrWhiteSpace(email))
+                {
+                    if (allowUnassignedStage) continue;
+                    throw new InvalidOperationException($"The handoff stage '{stageId}' has no recorded participant assignment.");
+                }
+                displayName = answers.GetValueOrDefault(StageAssignmentNameKey(stageId)) ?? email;
+            }
             if (string.IsNullOrWhiteSpace(email)) continue;
             var timing = ReadJsonString(item, "approvalTiming");
             result.Add(new ApproverInput
@@ -3100,6 +3281,23 @@ public sealed class FormsApplicationService(
                     string.Equals(timing, "Before", StringComparison.OrdinalIgnoreCase),
                 RequireSignature = ReadJsonBoolean(item, "requireSignature")
             });
+        }
+        return result;
+    }
+
+    private static Dictionary<string, string> ReadApproverAssignmentStages(FormDefinition definition)
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (!definition.Metadata.TryGetValue(FormSettingsMetadataKey, out var json) || string.IsNullOrWhiteSpace(json)) return result;
+        using var document = JsonDocument.Parse(json);
+        if (!document.RootElement.TryGetProperty("approverAssignmentStageIds", out var mappings) &&
+            !document.RootElement.TryGetProperty("ApproverAssignmentStageIds", out mappings)) return result;
+        if (mappings.ValueKind != JsonValueKind.Object) throw new InvalidOperationException("Invalid approver assignment configuration.");
+        foreach (var mapping in mappings.EnumerateObject())
+        {
+            if (mapping.Value.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(mapping.Value.GetString()))
+                throw new InvalidOperationException("Invalid approver assignment configuration.");
+            result.Add(mapping.Name, mapping.Value.GetString()!);
         }
         return result;
     }
@@ -3138,11 +3336,13 @@ public sealed class FormsApplicationService(
     private List<ApprovalStepRecord> BuildApprovalSteps(
         SubmitEntryRequest request,
         FormDefinition definition,
-        IReadOnlyDictionary<string, string?> answers)
+        IReadOnlyDictionary<string, string?> answers,
+        bool allowUnassignedStage = false)
     {
         // If the form definition has a workflow, resolve calculated expressions first
         var workflowSteps = definition.ApprovalWorkflow?.Steps ?? [];
-        var approvers = ResolveConfiguredApprovers(definition, answers, request.Approvers);
+        var approvers = ResolveConfiguredApprovers(definition, answers, request.Approvers, allowUnassignedStage);
+        var assignmentStages = ReadApproverAssignmentStages(definition);
 
         var steps = approvers
             .Select((approver, index) =>
@@ -3152,7 +3352,7 @@ public sealed class FormsApplicationService(
                 // Calculated routing: expression overrides the static approver from the request
                 var resolvedEmail = approver.Email;
                 var resolvedName = !string.IsNullOrEmpty(approver.DisplayName) ? approver.DisplayName : approver.Name;
-                if (workflowStep is not null)
+                if (workflowStep is not null && !assignmentStages.ContainsKey(approver.Id))
                 {
                     if (!string.IsNullOrWhiteSpace(workflowStep.ApproverEmailExpression))
                     {

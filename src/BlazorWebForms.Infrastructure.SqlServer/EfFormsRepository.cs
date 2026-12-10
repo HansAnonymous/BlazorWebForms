@@ -333,6 +333,13 @@ internal sealed class EfFormsRepository : IFormsRepository
             END;
 
             IF OBJECT_ID(N'ApprovalSteps', N'U') IS NOT NULL
+               AND COL_LENGTH(N'ApprovalSteps', N'WorkflowStageId') IS NULL
+            BEGIN
+                ALTER TABLE [ApprovalSteps]
+                ADD [WorkflowStageId] NVARCHAR(MAX) NULL;
+            END;
+
+            IF OBJECT_ID(N'ApprovalSteps', N'U') IS NOT NULL
                AND COL_LENGTH(N'ApprovalSteps', N'AcceptorMode') IS NULL
             BEGIN
                 ALTER TABLE [ApprovalSteps]
@@ -1124,6 +1131,7 @@ internal sealed class EfFormsRepository : IFormsRepository
                     {
                         Id = a.Id,
                         Order = a.Order,
+                        WorkflowStageId = a.WorkflowStageId,
                         ApproverId = a.ApproverId,
                         ApproverName = a.ApproverName,
                         ApproverEmail = a.ApproverEmail,
@@ -1144,6 +1152,7 @@ internal sealed class EfFormsRepository : IFormsRepository
                 }
 
                 existingStep.Order = a.Order;
+                existingStep.WorkflowStageId = a.WorkflowStageId;
                 existingStep.ApproverId = a.ApproverId;
                 existingStep.ApproverName = a.ApproverName;
                 existingStep.ApproverEmail = a.ApproverEmail;
@@ -1509,6 +1518,7 @@ internal sealed class EfFormsRepository : IFormsRepository
             {
                 Id = a.Id,
                 Order = a.Order,
+                WorkflowStageId = a.WorkflowStageId,
                 ApproverId = a.ApproverId,
                 ApproverName = a.ApproverName,
                 ApproverEmail = a.ApproverEmail,

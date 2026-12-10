@@ -22,6 +22,12 @@ if (args.Contains("--startup-legacy"))
     return;
 }
 
+if (args.Contains("--stage-migration"))
+{
+    await TestApprovalStageMigrationAsync();
+    return;
+}
+
 var services = new ServiceCollection();
 services.AddBlazorWebFormsCore();
 services.AddBlazorWebFormsSqlServer(options =>
@@ -57,7 +63,12 @@ if (args.Contains("--handoff-concurrency"))
     try
     {
     var source = dashboard.Forms.First(f => f.Versions.Count > 0);
-    var entry = new EntryRecord { FormId = source.Id, FormVersionId = source.Versions[0].Id, Status = EntryStatus.Draft, SubmittedByEmail = "first@example.com", Answers = new() { ["__handoff.stepId"] = "first" } };
+    var entry = new EntryRecord
+    {
+        FormId = source.Id, FormVersionId = source.Versions[0].Id, Status = EntryStatus.Draft,
+        SubmittedByEmail = "first@example.com", Answers = new() { ["__handoff.stepId"] = "first" },
+        ApprovalSteps = [new ApprovalStepRecord { Order = 1, ApproverId = "reviewer", WorkflowStageId = "review-stage", ApproverEmail = "reviewer@example.com", IsPreSubmission = true }]
+    };
     await repository.SaveEntryAsync(entry);
     Assert(entry.ConcurrencyToken?.Length == 8, "SQL insertion returns rowversion token.");
     await using var scope1 = provider.CreateAsyncScope();
@@ -68,14 +79,22 @@ if (args.Contains("--handoff-concurrency"))
     var stale = (await repo2.GetEntryAsync(entry.Id))!;
     var firstToken = first.ConcurrencyToken!.ToArray();
     var staleToken = stale.ConcurrencyToken!.ToArray();
+    Assert(first.ApprovalSteps.Single().WorkflowStageId == "review-stage" && first.ApprovalSteps.Single().Status == ApprovalStepStatus.Pending, "SQL reload preserves the approval stage and pending state.");
     first.SubmittedByEmail = "second@example.com";
     first.Answers["__handoff.stepId"] = "second";
+    first.ApprovalSteps.Single().Status = ApprovalStepStatus.Approved;
+    first.ApprovalSteps.Single().Signature = "signed";
+    first.ApprovalSteps.Single().WorkflowStageId = "review-stage-updated";
     await repo1.SaveDraftEntryIfUnchangedAsync(first, firstToken);
     Assert(!first.ConcurrencyToken!.SequenceEqual(firstToken), "SQL successful CAS refreshes token.");
     stale.Answers["spoof"] = "stale";
+    stale.ApprovalSteps.Single().WorkflowStageId = "stale-stage";
+    stale.ApprovalSteps.Single().Status = ApprovalStepStatus.Rejected;
     await AssertThrowsAsync(() => repo2.SaveDraftEntryIfUnchangedAsync(stale, staleToken), "SQL rejects stale writer.");
     var persisted = (await repository.GetEntryAsync(entry.Id))!;
-    Assert(persisted.SubmittedByEmail == "second@example.com" && persisted.Answers["__handoff.stepId"] == "second" && !persisted.Answers.ContainsKey("spoof"), "Stale SQL write leaves ownership and answers unchanged.");
+    Assert(persisted.SubmittedByEmail == "second@example.com" && persisted.Answers["__handoff.stepId"] == "second" && !persisted.Answers.ContainsKey("spoof") &&
+           persisted.ApprovalSteps.Single().WorkflowStageId == "review-stage-updated" && persisted.ApprovalSteps.Single().Status == ApprovalStepStatus.Approved && persisted.ApprovalSteps.Single().Signature == "signed",
+        "Stale SQL write leaves draft position and approval state unchanged.");
     persisted.Status = EntryStatus.Submitted;
     await repo1.SaveDraftEntryIfUnchangedAsync(persisted, persisted.ConcurrencyToken!);
     await AssertThrowsAsync(() => repo2.SaveDraftEntryIfUnchangedAsync(stale, staleToken), "SQL does not recreate or overwrite finalized draft.");
@@ -482,6 +501,55 @@ static async Task AssertThrowsAsync(Func<Task> action, string message)
     throw new InvalidOperationException(message);
 }
 
+static async Task TestApprovalStageMigrationAsync()
+{
+    const string migration = "20261208160000_AddApprovalWorkflowStageId";
+    var connectionString = $"Server=(localdb)\\MSSQLLocalDB;Database=BlazorWebFormsStageMigrationTest_{Guid.NewGuid():N};Trusted_Connection=True;";
+    var services = new ServiceCollection();
+    services.AddBlazorWebFormsCore();
+    services.AddBlazorWebFormsSqlServer(options => options.ConnectionString = connectionString);
+    await using var provider = services.BuildServiceProvider();
+    var db = provider.GetRequiredService<BlazorWebFormsDbContext>();
+    Assert(!db.Database.HasPendingModelChanges(), "The EF snapshot matches the current model.");
+    var created = false;
+    try
+    {
+        created = await db.Database.EnsureCreatedAsync();
+        Assert(created, "The isolated migration fixture must create a new database.");
+        var repository = provider.GetRequiredService<IFormsRepository>();
+        await repository.SeedAsync();
+        var forms = provider.GetRequiredService<FormsApplicationService>();
+        var source = (await forms.GetDashboardAsync()).Forms.First(f => f.Versions.Count > 0);
+        var entry = new EntryRecord
+        {
+            FormId = source.Id, FormVersionId = source.Versions[0].Id, Status = EntryStatus.Draft,
+            SubmittedByEmail = "first@example.com",
+            ApprovalSteps = [new ApprovalStepRecord { Order = 1, ApproverId = "reviewer", ApproverEmail = "reviewer@example.com" }]
+        };
+        await repository.SaveEntryAsync(entry);
+        await db.Database.ExecuteSqlRawAsync("ALTER TABLE [ApprovalSteps] DROP COLUMN [WorkflowStageId]");
+        await db.Database.ExecuteSqlRawAsync("CREATE TABLE [__EFMigrationsHistory] ([MigrationId] nvarchar(150) NOT NULL PRIMARY KEY, [ProductVersion] nvarchar(32) NOT NULL)");
+        var migrations = db.Database.GetMigrations().ToList();
+        Assert(migrations.Last() == migration, "The stage identity migration is discovered as the latest migration.");
+        foreach (var previous in migrations.Where(id => id != migration))
+        {
+            await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO [__EFMigrationsHistory] ([MigrationId], [ProductVersion]) VALUES ({previous}, '9.0.0')");
+        }
+
+        await repository.SeedAsync();
+        await repository.SeedAsync();
+        Assert((await db.Database.GetAppliedMigrationsAsync()).Contains(migration), "Startup applies the stage identity migration.");
+        var persisted = await repository.GetEntryAsync(entry.Id);
+        Assert(persisted is not null && persisted.ApprovalSteps.Single().ApproverId == "reviewer" && persisted.ApprovalSteps.Single().WorkflowStageId is null,
+            "The migration preserves existing approval records with a null stage ID.");
+        Console.WriteLine("Approval stage migration regression passed.");
+    }
+    finally
+    {
+        if (created) await db.Database.EnsureDeletedAsync();
+    }
+}
+
 static async Task TestLegacyStartupAsync()
 {
     var services = new ServiceCollection();
@@ -497,16 +565,17 @@ static async Task TestLegacyStartupAsync()
     {
         created = await db.Database.EnsureCreatedAsync();
         Assert(created, "The isolated startup fixture must create a new database.");
-        await db.Database.ExecuteSqlRawAsync("ALTER TABLE [ApprovalSteps] DROP COLUMN [IsPreSubmission], [RequireSignature]");
+        await db.Database.ExecuteSqlRawAsync("ALTER TABLE [ApprovalSteps] DROP COLUMN [IsPreSubmission], [RequireSignature], [WorkflowStageId]");
         var repository = provider.GetRequiredService<IFormsRepository>();
         await repository.SeedAsync();
         await repository.SeedAsync();
         var flags = await db.Database.SqlQueryRaw<int>("""
             SELECT CAST(CASE WHEN COL_LENGTH(N'ApprovalSteps', N'IsPreSubmission') IS NOT NULL
                               AND COL_LENGTH(N'ApprovalSteps', N'RequireSignature') IS NOT NULL
+                              AND COL_LENGTH(N'ApprovalSteps', N'WorkflowStageId') IS NOT NULL
                              THEN 1 ELSE 0 END AS int) AS [Value]
             """).SingleAsync();
-        Assert(flags == 1, "Legacy startup adds both approval flags and is repeatable.");
+        Assert(flags == 1, "Legacy startup adds approval flags and workflow stage identity and is repeatable.");
         Assert(!(await db.Database.GetAppliedMigrationsAsync()).Any(), "Legacy startup does not invent migration history.");
         Assert(await db.Forms.AnyAsync(), "Legacy startup seeds successfully.");
         Console.WriteLine("Legacy startup regression passed.");
