@@ -24,6 +24,7 @@ public static class BlazorWebFormsServiceCollectionExtensions
         services.TryAddSingleton<IFormulaEvaluator, SimpleFormulaEvaluator>();
         services.TryAddSingleton<ICaptchaValidator, NoOpCaptchaValidator>();
         services.TryAddSingleton<IFormAnalyticsStore, NoOpFormAnalyticsStore>();
+        services.AddScoped<WorkflowActionDispatcher>();
         services.AddScoped<FormsApplicationService>();
         return services;
     }

@@ -183,6 +183,20 @@ internal sealed class EfFormsRepository : IFormsRepository
                 ALTER TABLE [Entries] ADD [RowVersion] ROWVERSION NOT NULL;
             END;
 
+            IF OBJECT_ID(N'dbo.WorkflowEvents', N'U') IS NULL
+               AND OBJECT_ID(N'dbo.Entries', N'U') IS NOT NULL
+            BEGIN
+                CREATE TABLE [dbo].[WorkflowEvents] (
+                    [Id] UNIQUEIDENTIFIER NOT NULL CONSTRAINT [PK_WorkflowEvents] PRIMARY KEY,
+                    [EntryId] UNIQUEIDENTIFIER NOT NULL,
+                    [Trigger] NVARCHAR(64) NOT NULL,
+                    [OccurredUtc] DATETIMEOFFSET NOT NULL,
+                    [SnapshotJson] NVARCHAR(MAX) NOT NULL,
+                    CONSTRAINT [FK_WorkflowEvents_Entries_EntryId] FOREIGN KEY ([EntryId]) REFERENCES [dbo].[Entries]([Id]) ON DELETE CASCADE
+                );
+                CREATE INDEX [IX_WorkflowEvents_EntryId] ON [dbo].[WorkflowEvents] ([EntryId]);
+            END;
+
             IF OBJECT_ID(N'EntryFiles', N'U') IS NULL
                AND OBJECT_ID(N'Entries', N'U') IS NOT NULL
             BEGIN
@@ -1052,16 +1066,47 @@ internal sealed class EfFormsRepository : IFormsRepository
     }
 
     public Task SaveEntryAsync(EntryRecord entry, CancellationToken cancellationToken = default) =>
-        SaveEntryCoreAsync(entry, null, cancellationToken);
+        SaveEntryCoreAsync(entry, null, null, cancellationToken);
 
     public Task SaveDraftEntryIfUnchangedAsync(EntryRecord entry, byte[] expectedToken, CancellationToken cancellationToken = default)
     {
         if (expectedToken is null || expectedToken.Length != 8)
             throw new InvalidOperationException("The draft has no valid concurrency token. Reload and retry.");
-        return SaveEntryCoreAsync(entry, expectedToken, cancellationToken);
+        return SaveEntryCoreAsync(entry, expectedToken, null, cancellationToken);
     }
 
-    private async Task SaveEntryCoreAsync(EntryRecord entry, byte[]? expectedToken, CancellationToken cancellationToken)
+    public Task SaveEntryAndEnqueueWorkflowEventAsync(EntryRecord entry, WorkflowEventRecord workflowEvent, byte[]? expectedToken = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+        ArgumentNullException.ThrowIfNull(workflowEvent);
+        if (expectedToken is not null && expectedToken.Length != 8)
+            throw new InvalidOperationException("The draft has no valid concurrency token. Reload and retry.");
+        if (workflowEvent.Id == Guid.Empty || workflowEvent.EntryId != entry.Id ||
+            string.IsNullOrWhiteSpace(workflowEvent.Trigger) || workflowEvent.Trigger.Length > 64 || workflowEvent.Trigger != workflowEvent.Trigger.Trim() ||
+            workflowEvent.OccurredUtc == default || string.IsNullOrWhiteSpace(workflowEvent.SnapshotJson))
+            throw new InvalidOperationException("The workflow event is invalid.");
+        try
+        {
+            using var snapshot = JsonDocument.Parse(workflowEvent.SnapshotJson);
+            if (snapshot.RootElement.ValueKind != JsonValueKind.Object)
+                throw new InvalidOperationException("The workflow event snapshot must be a JSON object.");
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidOperationException("The workflow event snapshot is invalid JSON.", ex);
+        }
+        var snapshotEvent = new WorkflowEventRecord
+        {
+            Id = workflowEvent.Id,
+            EntryId = workflowEvent.EntryId,
+            Trigger = workflowEvent.Trigger,
+            OccurredUtc = workflowEvent.OccurredUtc,
+            SnapshotJson = workflowEvent.SnapshotJson
+        };
+        return SaveEntryCoreAsync(entry, expectedToken?.ToArray(), snapshotEvent, cancellationToken);
+    }
+
+    private async Task SaveEntryCoreAsync(EntryRecord entry, byte[]? expectedToken, WorkflowEventRecord? workflowEvent, CancellationToken cancellationToken)
     {
         db.ChangeTracker.Clear();
         var strategy = db.Database.CreateExecutionStrategy();
@@ -1287,6 +1332,13 @@ internal sealed class EfFormsRepository : IFormsRepository
                 throw new InvalidOperationException("The entry could not be saved due to a database update failure.", ex);
             }
 
+            if (workflowEvent is not null)
+            {
+                await db.Database.ExecuteSqlInterpolatedAsync($"""
+                    INSERT INTO [dbo].[WorkflowEvents] ([Id], [EntryId], [Trigger], [OccurredUtc], [SnapshotJson])
+                    VALUES ({workflowEvent.Id}, {workflowEvent.EntryId}, {workflowEvent.Trigger}, {workflowEvent.OccurredUtc}, {workflowEvent.SnapshotJson})
+                    """, cancellationToken);
+            }
             await transaction.CommitAsync(cancellationToken);
             entry.ConcurrencyToken = existing.RowVersion.ToArray();
         });

@@ -28,7 +28,8 @@ public sealed class FormsApplicationService(
     ICaptchaValidator captchaValidator,
     IFormAnalyticsStore analyticsStore,
     ILogger<FormsApplicationService> logger,
-    IEnumerable<IEntryFinalizationHandler>? finalizationHandlers = null)
+    IEnumerable<IEntryFinalizationHandler>? finalizationHandlers = null,
+    WorkflowActionDispatcher? workflowActionDispatcher = null)
 {
     private const int DefaultAdminEntryPageSize = 100;
 
@@ -2106,6 +2107,13 @@ public sealed class FormsApplicationService(
         SanitizeAndValidateBranding(definition.Branding);
         if (IsTemplatedFormEnabled(definition))
             GetHandoffSteps(definition);
+        var actions = WorkflowActionConfiguration.Read(definition);
+        if (actions.Count > 0)
+        {
+            if (workflowActionDispatcher is null)
+                throw new InvalidOperationException("Workflow action validation is not configured.");
+            workflowActionDispatcher.Validate(actions, definition);
+        }
 
         if (definition.Sections.Count == 0)
         {

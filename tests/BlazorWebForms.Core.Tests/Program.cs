@@ -5,8 +5,15 @@ using BlazorWebForms.Core.Services;
 using Microsoft.Extensions.DependencyInjection;
 using DemoFormFactory = BlazorWebForms.Core.Tests.TravelTestFormFactory;
 
+if (args.Contains("--workflow-actions"))
+{
+    await WorkflowActionRegressionTests.RunAsync();
+    return;
+}
+
 await DurationRegressionTests.RunAsync();
 if (args.Contains("--duration")) return;
+await WorkflowActionRegressionTests.RunAsync();
 
 await HandoffRegressionTests.RunAsync();
 if (args.Contains("--handoff"))

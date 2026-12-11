@@ -53,6 +53,14 @@ public interface IEntryFinalizationHandler
     Task HandleAsync(FormAggregate form, FormDefinition definition, EntryRecord entry, CancellationToken cancellationToken = default);
 }
 
+/// <summary>Implements a server-registered workflow action type.</summary>
+public interface IWorkflowActionHandler
+{
+    string Type { get; }
+    void Validate(WorkflowActionDefinition action, FormDefinition definition);
+    Task ExecuteAsync(WorkflowActionDefinition action, WorkflowActionContext context, CancellationToken cancellationToken = default);
+}
+
 public interface ICurrentUserContext
 {
     UserProfile GetCurrentUser();
@@ -134,6 +142,9 @@ public interface IFormsRepository
     /// <summary>Atomically saves an existing draft only if its repository-issued token still matches; updates the token on success.</summary>
     Task SaveDraftEntryIfUnchangedAsync(EntryRecord entry, byte[] expectedToken, CancellationToken cancellationToken = default) =>
         throw new NotSupportedException("This repository does not support atomic draft concurrency checks.");
+    /// <summary>Saves an entry and an immutable workflow event in the same transaction. An expected token enforces draft concurrency.</summary>
+    Task SaveEntryAndEnqueueWorkflowEventAsync(EntryRecord entry, WorkflowEventRecord workflowEvent, byte[]? expectedToken = null, CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("This repository does not support transactional workflow events.");
     Task<IReadOnlyList<EntryFileRecord>> GetOrphanedFilesAsync(DateTimeOffset olderThanUtc, CancellationToken cancellationToken = default);
     Task<int> DeleteDraftEntriesOlderThanAsync(DateTimeOffset olderThanUtc, CancellationToken cancellationToken = default);
 

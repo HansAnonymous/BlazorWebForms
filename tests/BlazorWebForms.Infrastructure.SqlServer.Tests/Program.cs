@@ -28,6 +28,12 @@ if (args.Contains("--stage-migration"))
     return;
 }
 
+if (args.Contains("--workflow-event"))
+{
+    await TestWorkflowEventPersistenceAsync();
+    return;
+}
+
 var services = new ServiceCollection();
 services.AddBlazorWebFormsCore();
 services.AddBlazorWebFormsSqlServer(options =>
@@ -530,7 +536,7 @@ static async Task TestApprovalStageMigrationAsync()
         await db.Database.ExecuteSqlRawAsync("ALTER TABLE [ApprovalSteps] DROP COLUMN [WorkflowStageId]");
         await db.Database.ExecuteSqlRawAsync("CREATE TABLE [__EFMigrationsHistory] ([MigrationId] nvarchar(150) NOT NULL PRIMARY KEY, [ProductVersion] nvarchar(32) NOT NULL)");
         var migrations = db.Database.GetMigrations().ToList();
-        Assert(migrations.Last() == migration, "The stage identity migration is discovered as the latest migration.");
+        Assert(migrations.Contains(migration), "The stage identity migration is discovered.");
         foreach (var previous in migrations.Where(id => id != migration))
         {
             await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO [__EFMigrationsHistory] ([MigrationId], [ProductVersion]) VALUES ({previous}, '9.0.0')");
@@ -543,6 +549,88 @@ static async Task TestApprovalStageMigrationAsync()
         Assert(persisted is not null && persisted.ApprovalSteps.Single().ApproverId == "reviewer" && persisted.ApprovalSteps.Single().WorkflowStageId is null,
             "The migration preserves existing approval records with a null stage ID.");
         Console.WriteLine("Approval stage migration regression passed.");
+    }
+    finally
+    {
+        if (created) await db.Database.EnsureDeletedAsync();
+    }
+}
+
+static async Task TestWorkflowEventPersistenceAsync()
+{
+    const string migration = "20261211150000_AddWorkflowEvents";
+    var services = new ServiceCollection();
+    services.AddBlazorWebFormsCore();
+    services.AddBlazorWebFormsSqlServer(options => options.ConnectionString =
+        $"Server=(localdb)\\MSSQLLocalDB;Database=BlazorWebFormsWorkflowEventTest_{Guid.NewGuid():N};Trusted_Connection=True;");
+    await using var provider = services.BuildServiceProvider();
+    var db = provider.GetRequiredService<BlazorWebFormsDbContext>();
+    var created = false;
+    try
+    {
+        created = await db.Database.EnsureCreatedAsync();
+        Assert(created, "The workflow event fixture creates an isolated database.");
+        var repository = provider.GetRequiredService<IFormsRepository>();
+        await repository.SeedAsync();
+        await db.Database.ExecuteSqlRawAsync("DROP TABLE [dbo].[WorkflowEvents]");
+        await db.Database.ExecuteSqlRawAsync("CREATE TABLE [__EFMigrationsHistory] ([MigrationId] nvarchar(150) NOT NULL PRIMARY KEY, [ProductVersion] nvarchar(32) NOT NULL)");
+        var migrations = db.Database.GetMigrations().ToList();
+        Assert(migrations.Last() == migration, "The workflow event migration is discovered.");
+        foreach (var previous in migrations.Where(id => id != migration))
+            await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO [__EFMigrationsHistory] ([MigrationId], [ProductVersion]) VALUES ({previous}, '10.0.6')");
+        await repository.SeedAsync();
+        await repository.SeedAsync();
+        Assert((await db.Database.GetAppliedMigrationsAsync()).Contains(migration), "Startup applies the workflow event migration.");
+        Assert(!db.Database.HasPendingModelChanges(), "Adding the event table does not introduce EF model drift.");
+
+        var source = (await provider.GetRequiredService<FormsApplicationService>().GetDashboardAsync()).Forms.First(f => f.Versions.Count > 0);
+        var entry = new EntryRecord { FormId = source.Id, FormVersionId = source.Versions[0].Id, Status = EntryStatus.Draft, SubmittedByEmail = "first@example.com" };
+        await repository.SaveEntryAsync(entry);
+        await using var scope = provider.CreateAsyncScope();
+        var staleRepository = scope.ServiceProvider.GetRequiredService<IFormsRepository>();
+        var stale = (await staleRepository.GetEntryAsync(entry.Id))!;
+        var token = entry.ConcurrencyToken!.ToArray();
+        entry.SubmittedByEmail = "second@example.com";
+        var workflowEvent = new WorkflowEventRecord { Id = Guid.NewGuid(), EntryId = entry.Id, Trigger = "Finalized", OccurredUtc = DateTimeOffset.UtcNow, SnapshotJson = "{\"version\":1}" };
+        await repository.SaveEntryAndEnqueueWorkflowEventAsync(entry, workflowEvent, token);
+        var eventCount = await db.Database.SqlQueryRaw<int>("SELECT COUNT(*) AS [Value] FROM [dbo].[WorkflowEvents]").SingleAsync();
+        Assert(eventCount == 1 && (await repository.GetEntryAsync(entry.Id))!.SubmittedByEmail == "second@example.com", "Entry and event commit together.");
+        var snapshot = await db.Database.SqlQueryRaw<string>("SELECT [SnapshotJson] AS [Value] FROM [dbo].[WorkflowEvents]").SingleAsync();
+        Assert(snapshot == workflowEvent.SnapshotJson, "The event snapshot is preserved exactly.");
+
+        stale.SubmittedByEmail = "stale@example.com";
+        var staleEvent = new WorkflowEventRecord { Id = Guid.NewGuid(), EntryId = entry.Id, Trigger = "Finalized", OccurredUtc = DateTimeOffset.UtcNow, SnapshotJson = "{}" };
+        await AssertThrowsAsync(() => staleRepository.SaveEntryAndEnqueueWorkflowEventAsync(stale, staleEvent, stale.ConcurrencyToken), "A stale entry must not enqueue an event.");
+        Assert(await db.Database.SqlQueryRaw<int>("SELECT COUNT(*) AS [Value] FROM [dbo].[WorkflowEvents]").SingleAsync() == 1, "A stale save leaves no event.");
+        entry.SubmittedByEmail = "duplicate@example.com";
+        try
+        {
+            await repository.SaveEntryAndEnqueueWorkflowEventAsync(entry, workflowEvent, entry.ConcurrencyToken);
+            throw new InvalidOperationException("A duplicate event ID was accepted.");
+        }
+        catch (SqlException ex) when (ex.Number is 2601 or 2627) { }
+        Assert((await staleRepository.GetEntryAsync(entry.Id))!.SubmittedByEmail == "second@example.com", "A duplicate event rolls back the entry update.");
+        var invalidEvent = new WorkflowEventRecord { Id = Guid.NewGuid(), EntryId = entry.Id, Trigger = "Finalized", OccurredUtc = DateTimeOffset.UtcNow, SnapshotJson = "[]" };
+        await AssertThrowsAsync(() => repository.SaveEntryAndEnqueueWorkflowEventAsync(entry, invalidEvent, entry.ConcurrencyToken), "Non-object snapshots are rejected.");
+        Assert((await staleRepository.GetEntryAsync(entry.Id))!.SubmittedByEmail == "second@example.com" &&
+               await db.Database.SqlQueryRaw<int>("SELECT COUNT(*) AS [Value] FROM [dbo].[WorkflowEvents]").SingleAsync() == 1,
+            "Invalid event input changes neither entry nor event rows.");
+
+        var newEntry = new EntryRecord { FormId = source.Id, FormVersionId = source.Versions[0].Id, Status = EntryStatus.Draft, SubmittedByEmail = "new@example.com" };
+        var newEvent = new WorkflowEventRecord { Id = workflowEvent.Id, EntryId = newEntry.Id, Trigger = "Finalized", OccurredUtc = DateTimeOffset.UtcNow, SnapshotJson = "{}" };
+        try
+        {
+            await repository.SaveEntryAndEnqueueWorkflowEventAsync(newEntry, newEvent);
+            throw new InvalidOperationException("A duplicate event ID was accepted for a new entry.");
+        }
+        catch (SqlException ex) when (ex.Number is 2601 or 2627) { }
+        Assert(await staleRepository.GetEntryAsync(newEntry.Id) is null, "An event insertion failure rolls back a new entry.");
+        newEvent.Id = Guid.NewGuid();
+        await repository.SaveEntryAndEnqueueWorkflowEventAsync(newEntry, newEvent);
+        Assert((await staleRepository.GetEntryAsync(newEntry.Id)) is not null &&
+               await db.Database.SqlQueryRaw<int>("SELECT COUNT(*) AS [Value] FROM [dbo].[WorkflowEvents]").SingleAsync() == 2,
+            "A new entry and its event commit together.");
+        Console.WriteLine("Workflow event persistence regression passed.");
     }
     finally
     {
@@ -568,14 +656,17 @@ static async Task TestLegacyStartupAsync()
         await db.Database.ExecuteSqlRawAsync("ALTER TABLE [ApprovalSteps] DROP COLUMN [IsPreSubmission], [RequireSignature], [WorkflowStageId]");
         var repository = provider.GetRequiredService<IFormsRepository>();
         await repository.SeedAsync();
+        await db.Database.ExecuteSqlRawAsync("DROP TABLE [dbo].[WorkflowEvents]");
+        await repository.SeedAsync();
         await repository.SeedAsync();
         var flags = await db.Database.SqlQueryRaw<int>("""
             SELECT CAST(CASE WHEN COL_LENGTH(N'ApprovalSteps', N'IsPreSubmission') IS NOT NULL
                               AND COL_LENGTH(N'ApprovalSteps', N'RequireSignature') IS NOT NULL
                               AND COL_LENGTH(N'ApprovalSteps', N'WorkflowStageId') IS NOT NULL
+                              AND OBJECT_ID(N'dbo.WorkflowEvents', N'U') IS NOT NULL
                              THEN 1 ELSE 0 END AS int) AS [Value]
             """).SingleAsync();
-        Assert(flags == 1, "Legacy startup adds approval flags and workflow stage identity and is repeatable.");
+        Assert(flags == 1, "Legacy startup adds approval columns and the workflow event table and is repeatable.");
         Assert(!(await db.Database.GetAppliedMigrationsAsync()).Any(), "Legacy startup does not invent migration history.");
         Assert(await db.Forms.AnyAsync(), "Legacy startup seeds successfully.");
         Console.WriteLine("Legacy startup regression passed.");
