@@ -34,6 +34,12 @@ if (args.Contains("--workflow-event"))
     return;
 }
 
+if (args.Contains("--conversation-concurrency"))
+{
+    await TestConversationConcurrencyAsync();
+    return;
+}
+
 var services = new ServiceCollection();
 services.AddBlazorWebFormsCore();
 services.AddBlazorWebFormsSqlServer(options =>
@@ -86,6 +92,17 @@ if (args.Contains("--handoff-concurrency"))
     var firstToken = first.ConcurrencyToken!.ToArray();
     var staleToken = stale.ConcurrencyToken!.ToArray();
     Assert(first.ApprovalSteps.Single().WorkflowStageId == "review-stage" && first.ApprovalSteps.Single().Status == ApprovalStepStatus.Pending, "SQL reload preserves the approval stage and pending state.");
+    var message = new WorkflowConversationMessage
+    {
+        Id = Guid.NewGuid(), StageId = "review-stage", AuthorEmail = "reviewer@example.com",
+        AuthorName = "Reviewer", Body = "Please clarify.", CreatedUtc = DateTimeOffset.UtcNow
+    };
+    first.ConversationMessages.Add(message);
+    stale.ConversationMessages.Add(new WorkflowConversationMessage
+    {
+        Id = Guid.NewGuid(), StageId = "review-stage", AuthorEmail = "stale@example.com",
+        AuthorName = "Stale", Body = "Must not persist", CreatedUtc = DateTimeOffset.UtcNow
+    });
     first.SubmittedByEmail = "second@example.com";
     first.Answers["__handoff.stepId"] = "second";
     first.ApprovalSteps.Single().Status = ApprovalStepStatus.Approved;
@@ -101,6 +118,18 @@ if (args.Contains("--handoff-concurrency"))
     Assert(persisted.SubmittedByEmail == "second@example.com" && persisted.Answers["__handoff.stepId"] == "second" && !persisted.Answers.ContainsKey("spoof") &&
            persisted.ApprovalSteps.Single().WorkflowStageId == "review-stage-updated" && persisted.ApprovalSteps.Single().Status == ApprovalStepStatus.Approved && persisted.ApprovalSteps.Single().Signature == "signed",
         "Stale SQL write leaves draft position and approval state unchanged.");
+    var savedMessage = persisted.ConversationMessages.Single();
+    Assert(savedMessage.Id == message.Id && savedMessage.StageId == message.StageId && savedMessage.AuthorEmail == message.AuthorEmail &&
+           savedMessage.AuthorName == message.AuthorName && savedMessage.Body == message.Body && savedMessage.CreatedUtc == message.CreatedUtc,
+        "SQL preserves conversation message fields and rejects the stale append atomically.");
+    var reloadedDraft = (await repository.GetDraftEntryAsync(source.Id, "second@example.com"))!;
+    Assert(reloadedDraft.ConversationMessages.Single().Id == message.Id, "Draft lookup returns conversation messages after reassignment.");
+    var listed = await repository.QueryEntriesAsync(new EntryQueryOptions { FormId = source.Id });
+    Assert(listed.Single(e => e.Id == entry.Id).ConversationMessages.Count == 0, "Generic entry query does not load conversation messages.");
+    persisted.ConversationMessages.Clear();
+    await repo1.SaveDraftEntryIfUnchangedAsync(persisted, persisted.ConcurrencyToken!);
+    persisted = (await repository.GetEntryAsync(entry.Id))!;
+    Assert(persisted.ConversationMessages.Single().Id == message.Id, "Saving an entry without loaded messages does not delete conversation history.");
     persisted.Status = EntryStatus.Submitted;
     await repo1.SaveDraftEntryIfUnchangedAsync(persisted, persisted.ConcurrencyToken!);
     await AssertThrowsAsync(() => repo2.SaveDraftEntryIfUnchangedAsync(stale, staleToken), "SQL does not recreate or overwrite finalized draft.");
@@ -507,9 +536,80 @@ static async Task AssertThrowsAsync(Func<Task> action, string message)
     throw new InvalidOperationException(message);
 }
 
+static async Task TestConversationConcurrencyAsync()
+{
+    var services = new ServiceCollection();
+    services.AddBlazorWebFormsCore();
+    services.AddBlazorWebFormsSqlServer(options => options.ConnectionString =
+        $"Server=(localdb)\\MSSQLLocalDB;Database=BlazorWebFormsConversationTest_{Guid.NewGuid():N};Trusted_Connection=True;MultipleActiveResultSets=True;");
+    await using var provider = services.BuildServiceProvider();
+    var db = provider.GetRequiredService<BlazorWebFormsDbContext>();
+    var created = false;
+    try
+    {
+        created = await db.Database.EnsureCreatedAsync();
+        Assert(created, "The conversation test creates an isolated database.");
+        var repository = provider.GetRequiredService<IFormsRepository>();
+        await repository.SeedAsync();
+        var source = (await provider.GetRequiredService<FormsApplicationService>().GetDashboardAsync()).Forms.First(f => f.Versions.Count > 0);
+        var entry = new EntryRecord { FormId = source.Id, FormVersionId = source.Versions[0].Id, Status = EntryStatus.Draft, SubmittedByEmail = "draft@example.com" };
+        await repository.SaveEntryAsync(entry);
+
+        await using var scope1 = provider.CreateAsyncScope();
+        await using var scope2 = provider.CreateAsyncScope();
+        var repo1 = scope1.ServiceProvider.GetRequiredService<IFormsRepository>();
+        var repo2 = scope2.ServiceProvider.GetRequiredService<IFormsRepository>();
+        var first = (await repo1.GetEntryAsync(entry.Id))!;
+        var second = (await repo2.GetEntryAsync(entry.Id))!;
+        var token = first.ConcurrencyToken!.ToArray();
+        Assert(token.Length == 8 && second.ConcurrencyToken!.SequenceEqual(token), "Both writers start with the same draft rowversion.");
+        var firstMessage = new WorkflowConversationMessage { StageId = "review", AuthorEmail = "first@example.com", AuthorName = "First", Body = "First message" };
+        var secondMessage = new WorkflowConversationMessage { StageId = "review", AuthorEmail = "second@example.com", AuthorName = "Second", Body = "Second message" };
+        first.ConversationMessages.Add(firstMessage);
+        second.ConversationMessages.Add(secondMessage);
+
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task<bool> Append(IFormsRepository repo, EntryRecord candidate)
+        {
+            await gate.Task;
+            try
+            {
+                await repo.SaveDraftEntryIfUnchangedAsync(candidate, token.ToArray());
+                return true;
+            }
+            catch (InvalidOperationException ex) when (ex.InnerException is DbUpdateConcurrencyException)
+            {
+                return false;
+            }
+        }
+        var firstTask = Append(repo1, first);
+        var secondTask = Append(repo2, second);
+        gate.SetResult();
+        var results = await Task.WhenAll(firstTask, secondTask);
+        Assert(results.Count(success => success) == 1, "Exactly one concurrent message-only append succeeds.");
+
+        var winner = results[0] ? first : second;
+        var winningMessage = results[0] ? firstMessage : secondMessage;
+        var losingMessage = results[0] ? secondMessage : firstMessage;
+        var persisted = (await repository.GetEntryAsync(entry.Id))!;
+        Assert(persisted.ConversationMessages.Count == 1 && persisted.ConversationMessages[0].Id == winningMessage.Id &&
+               persisted.ConversationMessages[0].Body == winningMessage.Body && persisted.ConversationMessages.All(m => m.Id != losingMessage.Id),
+            "The winning message persists and the failed append is absent.");
+        Assert(winner.ConcurrencyToken is { Length: 8 } && !winner.ConcurrencyToken.SequenceEqual(token) &&
+               persisted.ConcurrencyToken!.SequenceEqual(winner.ConcurrencyToken),
+            "A message-only append changes and returns the persisted rowversion.");
+        Console.WriteLine("Conversation message-only concurrency regression passed.");
+    }
+    finally
+    {
+        if (created) await db.Database.EnsureDeletedAsync();
+    }
+}
+
 static async Task TestApprovalStageMigrationAsync()
 {
     const string migration = "20261208160000_AddApprovalWorkflowStageId";
+    const string conversationMigration = "20261216150000_AddWorkflowConversationMessages";
     var connectionString = $"Server=(localdb)\\MSSQLLocalDB;Database=BlazorWebFormsStageMigrationTest_{Guid.NewGuid():N};Trusted_Connection=True;";
     var services = new ServiceCollection();
     services.AddBlazorWebFormsCore();
@@ -534,17 +634,21 @@ static async Task TestApprovalStageMigrationAsync()
         };
         await repository.SaveEntryAsync(entry);
         await db.Database.ExecuteSqlRawAsync("ALTER TABLE [ApprovalSteps] DROP COLUMN [WorkflowStageId]");
+        await db.Database.ExecuteSqlRawAsync("DROP TABLE [dbo].[WorkflowConversationMessages]");
         await db.Database.ExecuteSqlRawAsync("CREATE TABLE [__EFMigrationsHistory] ([MigrationId] nvarchar(150) NOT NULL PRIMARY KEY, [ProductVersion] nvarchar(32) NOT NULL)");
         var migrations = db.Database.GetMigrations().ToList();
-        Assert(migrations.Contains(migration), "The stage identity migration is discovered.");
-        foreach (var previous in migrations.Where(id => id != migration))
+        Assert(migrations.Contains(migration) && migrations.Contains(conversationMigration), "Stage identity and conversation migrations are discovered.");
+        foreach (var previous in migrations.Where(id => id != migration && id != conversationMigration))
         {
             await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO [__EFMigrationsHistory] ([MigrationId], [ProductVersion]) VALUES ({previous}, '9.0.0')");
         }
 
         await repository.SeedAsync();
         await repository.SeedAsync();
-        Assert((await db.Database.GetAppliedMigrationsAsync()).Contains(migration), "Startup applies the stage identity migration.");
+        var applied = (await db.Database.GetAppliedMigrationsAsync()).ToList();
+        Assert(applied.Contains(migration) && applied.Contains(conversationMigration), "Startup applies both pending migrations.");
+        Assert(await db.Database.SqlQueryRaw<int>("SELECT CAST(CASE WHEN OBJECT_ID(N'dbo.WorkflowConversationMessages', N'U') IS NOT NULL THEN 1 ELSE 0 END AS int) AS [Value]").SingleAsync() == 1,
+            "Conversation migration creates its table.");
         var persisted = await repository.GetEntryAsync(entry.Id);
         Assert(persisted is not null && persisted.ApprovalSteps.Single().ApproverId == "reviewer" && persisted.ApprovalSteps.Single().WorkflowStageId is null,
             "The migration preserves existing approval records with a null stage ID.");
@@ -575,7 +679,7 @@ static async Task TestWorkflowEventPersistenceAsync()
         await db.Database.ExecuteSqlRawAsync("DROP TABLE [dbo].[WorkflowEvents]");
         await db.Database.ExecuteSqlRawAsync("CREATE TABLE [__EFMigrationsHistory] ([MigrationId] nvarchar(150) NOT NULL PRIMARY KEY, [ProductVersion] nvarchar(32) NOT NULL)");
         var migrations = db.Database.GetMigrations().ToList();
-        Assert(migrations.Last() == migration, "The workflow event migration is discovered.");
+        Assert(migrations.Contains(migration), "The workflow event migration is discovered.");
         foreach (var previous in migrations.Where(id => id != migration))
             await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO [__EFMigrationsHistory] ([MigrationId], [ProductVersion]) VALUES ({previous}, '10.0.6')");
         await repository.SeedAsync();
@@ -657,6 +761,7 @@ static async Task TestLegacyStartupAsync()
         var repository = provider.GetRequiredService<IFormsRepository>();
         await repository.SeedAsync();
         await db.Database.ExecuteSqlRawAsync("DROP TABLE [dbo].[WorkflowEvents]");
+        await db.Database.ExecuteSqlRawAsync("DROP TABLE [dbo].[WorkflowConversationMessages]");
         await repository.SeedAsync();
         await repository.SeedAsync();
         var flags = await db.Database.SqlQueryRaw<int>("""
@@ -664,9 +769,10 @@ static async Task TestLegacyStartupAsync()
                               AND COL_LENGTH(N'ApprovalSteps', N'RequireSignature') IS NOT NULL
                               AND COL_LENGTH(N'ApprovalSteps', N'WorkflowStageId') IS NOT NULL
                               AND OBJECT_ID(N'dbo.WorkflowEvents', N'U') IS NOT NULL
+                              AND OBJECT_ID(N'dbo.WorkflowConversationMessages', N'U') IS NOT NULL
                              THEN 1 ELSE 0 END AS int) AS [Value]
             """).SingleAsync();
-        Assert(flags == 1, "Legacy startup adds approval columns and the workflow event table and is repeatable.");
+        Assert(flags == 1, "Legacy startup adds approval columns and workflow tables and is repeatable.");
         Assert(!(await db.Database.GetAppliedMigrationsAsync()).Any(), "Legacy startup does not invent migration history.");
         Assert(await db.Forms.AnyAsync(), "Legacy startup seeds successfully.");
         Console.WriteLine("Legacy startup regression passed.");

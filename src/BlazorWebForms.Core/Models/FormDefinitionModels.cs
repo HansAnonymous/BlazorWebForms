@@ -76,6 +76,10 @@ public sealed class FormFieldDefinition
     public string HelpText { get; set; } = string.Empty;
     public bool Required { get; set; }
     public bool Searchable { get; set; }
+    /// <summary>Allow multiple selections; answers are JSON arrays of option values.</summary>
+    public bool MultiSelect { get; set; }
+    /// <summary>Display select choices in a searchable autocomplete control.</summary>
+    public bool AutoComplete { get; set; }
     public bool ReadOnly { get; set; }
     public string? RegexPattern { get; set; }
     public string? DefaultValue { get; set; }

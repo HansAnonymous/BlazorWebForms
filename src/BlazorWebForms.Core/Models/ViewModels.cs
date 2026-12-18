@@ -31,6 +31,7 @@ public sealed class EntryDetailViewModel
     public required EntryRecord Entry { get; init; }
     public required FormDefinition Definition { get; init; }
     public required bool CanView { get; init; }
+    public bool CanReviewConversation { get; init; }
     public string? HistoricalRenderWarning { get; init; }
 }
 
@@ -106,6 +107,16 @@ public sealed class TransferDraftSubmissionRequest
 }
 
 public enum HandoffNotificationOutcome { Sent, Disabled, Unknown, Failed }
+
+/// <summary>Minimal current route for an authorized draft.</summary>
+public class DraftRoute
+{
+    public Guid FormId { get; init; }
+    public string Slug { get; init; } = string.Empty;
+}
+
+/// <summary>Current route for an authorized handoff draft.</summary>
+public sealed class HandoffDraftRoute : DraftRoute { }
 
 public sealed class DraftUpgradeResult
 {

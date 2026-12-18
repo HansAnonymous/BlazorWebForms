@@ -197,6 +197,22 @@ internal sealed class EfFormsRepository : IFormsRepository
                 CREATE INDEX [IX_WorkflowEvents_EntryId] ON [dbo].[WorkflowEvents] ([EntryId]);
             END;
 
+            IF OBJECT_ID(N'dbo.WorkflowConversationMessages', N'U') IS NULL
+               AND OBJECT_ID(N'dbo.Entries', N'U') IS NOT NULL
+            BEGIN
+                CREATE TABLE [dbo].[WorkflowConversationMessages] (
+                    [Id] UNIQUEIDENTIFIER NOT NULL CONSTRAINT [PK_WorkflowConversationMessages] PRIMARY KEY,
+                    [EntryId] UNIQUEIDENTIFIER NOT NULL,
+                    [StageId] NVARCHAR(MAX) NOT NULL,
+                    [AuthorEmail] NVARCHAR(MAX) NOT NULL,
+                    [AuthorName] NVARCHAR(MAX) NOT NULL,
+                    [Body] NVARCHAR(MAX) NOT NULL,
+                    [CreatedUtc] DATETIMEOFFSET NOT NULL,
+                    CONSTRAINT [FK_WorkflowConversationMessages_Entries_EntryId] FOREIGN KEY ([EntryId]) REFERENCES [dbo].[Entries]([Id]) ON DELETE CASCADE
+                );
+                CREATE INDEX [IX_WorkflowConversationMessages_EntryId_CreatedUtc] ON [dbo].[WorkflowConversationMessages] ([EntryId], [CreatedUtc]);
+            END;
+
             IF OBJECT_ID(N'EntryFiles', N'U') IS NULL
                AND OBJECT_ID(N'Entries', N'U') IS NOT NULL
             BEGIN
@@ -917,6 +933,7 @@ internal sealed class EfFormsRepository : IFormsRepository
 
         if (entryIds.Count > 0)
         {
+            await db.WorkflowConversationMessages.Where(item => entryIds.Contains(item.EntryId)).ExecuteDeleteAsync(cancellationToken);
             await db.ApprovalAuditEvents.Where(item => entryIds.Contains(item.EntryId)).ExecuteDeleteAsync(cancellationToken);
             await db.ApprovalSteps.Where(item => entryIds.Contains(item.EntryId)).ExecuteDeleteAsync(cancellationToken);
             await db.EntryRevisions.Where(item => entryIds.Contains(item.EntryId)).ExecuteDeleteAsync(cancellationToken);
@@ -1039,6 +1056,7 @@ internal sealed class EfFormsRepository : IFormsRepository
         var entity = await db.Entries
             .Include(e => e.Revisions)
             .Include(e => e.ApprovalSteps)
+            .Include(e => e.ConversationMessages)
             .Include(e => e.ApprovalAuditTrail)
             .Include(e => e.Files)
             .Include(e => e.SearchIndexEntries)
@@ -1053,6 +1071,7 @@ internal sealed class EfFormsRepository : IFormsRepository
         var entity = await db.Entries
             .Include(e => e.Revisions)
             .Include(e => e.ApprovalSteps)
+            .Include(e => e.ConversationMessages)
             .Include(e => e.ApprovalAuditTrail)
             .Include(e => e.Files)
             .Include(e => e.SearchIndexEntries)
@@ -1117,6 +1136,7 @@ internal sealed class EfFormsRepository : IFormsRepository
             var existing = await db.Entries
                 .Include(e => e.Revisions)
                 .Include(e => e.ApprovalSteps)
+                .Include(e => e.ConversationMessages)
                 .Include(e => e.Files)
                 .Include(e => e.SearchIndexEntries)
                 .AsSplitQuery()
@@ -1221,6 +1241,24 @@ internal sealed class EfFormsRepository : IFormsRepository
                 {
                     db.ApprovalSteps.Remove(existingStep);
                 }
+            }
+
+            var existingMessageIds = existing.ConversationMessages.Select(m => m.Id).ToHashSet();
+            foreach (var message in entry.ConversationMessages)
+            {
+                if (!existingMessageIds.Add(message.Id))
+                    continue;
+
+                db.WorkflowConversationMessages.Add(new WorkflowConversationMessageEntity
+                {
+                    Id = message.Id,
+                    EntryId = existing.Id,
+                    StageId = message.StageId,
+                    AuthorEmail = message.AuthorEmail,
+                    AuthorName = message.AuthorName,
+                    Body = message.Body,
+                    CreatedUtc = message.CreatedUtc
+                });
             }
 
             var existingAuditIds = await db.ApprovalAuditEvents
@@ -1589,6 +1627,18 @@ internal sealed class EfFormsRepository : IFormsRepository
                 DelegatedToName = a.DelegatedToName,
                 DelegatedUtc = a.DelegatedUtc
             }).ToList(),
+            ConversationMessages = entity.ConversationMessages
+                .OrderBy(m => m.CreatedUtc)
+                .ThenBy(m => m.Id)
+                .Select(m => new WorkflowConversationMessage
+                {
+                    Id = m.Id,
+                    StageId = m.StageId,
+                    AuthorEmail = m.AuthorEmail,
+                    AuthorName = m.AuthorName,
+                    Body = m.Body,
+                    CreatedUtc = m.CreatedUtc
+                }).ToList(),
             ApprovalAuditTrail = entity.ApprovalAuditTrail
                 .OrderBy(a => a.OccurredUtc)
                 .Select(a => new ApprovalAuditEvent

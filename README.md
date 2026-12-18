@@ -49,6 +49,18 @@ Core has **no dependency** on any database, email provider, or UI framework. Eve
 
 `TemporalFieldHelper` provides shared calendar-based duration and date formatting. Field metadata `date.format` selects a supported date display pattern; `duration.format` supports `years-months`, `years-months-days`, `months`, `days`, or `range`. Formatting does not alter the stored dates. Hosts render a Duration field using two date inputs and the selected format.
 
+### Upgrading drafts
+
+Call `UpgradeDraftAsync` for ordinary drafts or `UpgradeHandoffDraftAsync` for handoff drafts. Both require an authenticated owner/current assignee, submit permission, the expected latest published version and a repository that implements atomic draft concurrency checks. They reject transitions between ordinary and handoff workflows. Existing drafts must be upgraded before saving or submitting against a newer version; draft edits and submissions also use atomic concurrency checks. Anonymous draft resumption is not supported. Hosts should reload a draft after a concurrency conflict.
+
+Presentation edits, reordered or removed sections/questions, additions, and safe answer conversions are supported. New required questions assigned to a completed handoff stage may be upgraded, but must be answered before advancing or submitting; return the draft to that participant. Legacy two-party workflows have no return operation, so missing new required initiator answers block upgrade. Changes that make an existing completed-stage answer required are checked during upgrade. A populated answer or attachment that cannot be represented safely, changed handoff routing, or changes covered by a completed approval block upgrade. Matrix and repeatable label/order changes preserve answers; structural changes are conservative. On rejection the old draft remains intact; show `IncompatibilityReason` and offer an explicit recovery/restart path.
+
+Removed answers and attachments remain on the entry but are not rendered by the ordinary editor. They are retained for authorized recovery through entry data/file access; hosts need a separate recovery UI or export. They cannot be edited or replaced through removed fields. An unambiguous legacy builder-generated identifier with the same form prefix and six-character suffix is mapped to its renamed question or option. The old live answer key is removed to avoid a stale duplicate; its original value is preserved in revision history. Rebuild the editor state from the returned upgraded draft instead of resubmitting stale keys. Hosts should keep identifiers and option values stable when editing labels.
+
+Draft saves and submissions merge existing answers and files; omit a field to retain it and explicitly clear an editable field to remove its answer or attachment. Existing integrations that relied on omission to delete values must send explicit clears. Retained removed fields cannot be cleared this way.
+
+For any explicit draft link, call `ResolveDraftRouteAsync(draftId)` before looking up the URL slug. It returns only the current form ID and slug for an authenticated draft owner/current assignee with submit permission, or null for missing, submitted, inaccessible, or unauthorized drafts. Load the published form using the returned slug and verify its form ID still matches before displaying it; never fall back to the link's original slug if resolution fails. This avoids routing a stale link to another form if a slug has been reused. Recheck draft authorization when reading or updating it. `ResolveHandoffDraftRouteAsync` remains available for handoff-only callers.
+
 ---
 
 ## Quick Start

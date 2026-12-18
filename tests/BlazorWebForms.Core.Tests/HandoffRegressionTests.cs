@@ -56,6 +56,41 @@ internal static class HandoffRegressionTests
         calculated.Kind = FormFieldKind.Calculated;
         calculated.FormulaExpression = "1+2";
         definition.Sections[0].Fields.Add(calculated);
+        var stageOnly = Field("stageOnly", "Any");
+        stageOnly.Required = true;
+        stageOnly.VisibilityRules = new VisibilityConditionDefinition { Rules = [new VisibilityRuleDefinition
+        {
+            FieldId = VisibilityEvaluationHelper.CurrentHandoffStageFieldId, Operator = VisibilityRuleOperator.Equals, Value = "two"
+        }] };
+        definition.Sections[0].Fields.Add(stageOnly);
+        var sectionOnlyField = Field("sectionOnly", "Any");
+        sectionOnlyField.Required = true;
+        definition.Sections.Add(new FormSectionDefinition { Title = "Stage two section", VisibilityRules = new VisibilityConditionDefinition
+        {
+            Rules = [new VisibilityRuleDefinition { FieldId = VisibilityEvaluationHelper.CurrentHandoffStageFieldId, Operator = VisibilityRuleOperator.Equals, Value = "two" }]
+        }, Fields = [sectionOnlyField] });
+        var evaluator = provider.GetRequiredService<IConditionEvaluator>();
+        var stageAnswers = new Dictionary<string, string?> { ["__handoff.stepId"] = "one" };
+        Check(!evaluator.IsVisible(stageOnly.VisibilityRules, stageAnswers) &&
+              evaluator.IsVisible(stageOnly.VisibilityRules, VisibilityEvaluationHelper.WithHandoffStage(stageAnswers, "two")) &&
+              stageAnswers["__handoff.stepId"] == "one", "Stage visibility uses the supplied stage without mutating answers");
+        var firstOnly = new VisibilityConditionDefinition { Rules = [new VisibilityRuleDefinition
+        {
+            FieldId = VisibilityEvaluationHelper.CurrentHandoffStageFieldId, Operator = VisibilityRuleOperator.Equals, Value = "one"
+        }] };
+        Check(!VisibilityEvaluationHelper.IsFieldVisibleForAnyHandoffStage(evaluator, firstOnly, stageOnly.VisibilityRules, stageAnswers, ["one", "two"]),
+            "Review excludes a field whose section and field conditions never match the same stage");
+        users.Email = "builder@example.com";
+        var publishable = await app.SaveDraftAsync(new() { Name = "Stage visibility", Slug = $"stage-visibility-{Guid.NewGuid():N}", Definition = definition });
+        await app.PublishAsync(publishable.Id);
+        var invalidVisibility = serializer.Deserialize(serializer.Serialize(definition));
+        invalidVisibility.Sections[0].Fields.Single(field => field.Id == "stageOnly").VisibilityRules!.Rules[0].Value = "missing";
+        var invalidVisibilityForm = await app.SaveDraftAsync(new() { Name = "Bad stage visibility", Slug = $"stage-visibility-{Guid.NewGuid():N}", Definition = invalidVisibility });
+        await Throws(() => app.PublishAsync(invalidVisibilityForm.Id), "Unknown visibility stage blocks publication");
+        invalidVisibility.Sections[0].Fields.Single(field => field.Id == "stageOnly").VisibilityRules!.Rules[0].Value = "two";
+        invalidVisibility.Sections[0].Fields.Single(field => field.Id == "stageOnly").VisibilityRules!.Rules[0].Operator = VisibilityRuleOperator.Contains;
+        invalidVisibilityForm = await app.SaveDraftAsync(new() { Name = "Bad stage operator", Slug = $"stage-visibility-{Guid.NewGuid():N}", Definition = invalidVisibility });
+        await Throws(() => app.PublishAsync(invalidVisibilityForm.Id), "Invalid stage visibility operator blocks publication");
         var form = new FormAggregate { Name = "Handoff", Publication = { AccessMode = FormAccessMode.Authenticated } };
         form.Versions.Add(new FormVersionRecord { VersionNumber = 1, DefinitionJson = serializer.Serialize(definition) });
         await repo.SaveFormAsync(form);
@@ -93,6 +128,10 @@ internal static class HandoffRegressionTests
         draft = await app.SaveDraftSubmissionAsync(form.Id, new() { DraftEntryId = id, Answers = new() { ["middle"] = "middle value", ["__handoff.stepId"] = "three", ["__templated.initiatorEmail"] = "evil@example.com" } });
         Check(draft.Answers["__handoff.stepId"] == "two" && draft.Answers["__templated.initiatorEmail"] == "first@example.com" && draft.Answers["first"] == "original" && draft.Files.Count == 1, "Stored metadata answers and files survive save");
         await Throws(() => app.SubmitEntryAsync(form.Id, new() { DraftEntryId = id }), "Middle step cannot submit");
+        await Throws(() => app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = id, RecipientEmail = "third@example.com" }), "Required field visible only to stage two blocks advancement despite spoofed metadata");
+        draft = await app.SaveDraftSubmissionAsync(form.Id, new() { DraftEntryId = id, Answers = new() { ["stageOnly"] = "stage two answer" } });
+        await Throws(() => app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = id, RecipientEmail = "third@example.com" }), "Required field in a stage-two-only section blocks advancement");
+        draft = await app.SaveDraftSubmissionAsync(form.Id, new() { DraftEntryId = id, Answers = new() { ["sectionOnly"] = "section answer" } });
         notifier.FailHandoff = true;
         var transferResult = await app.TransferDraftSubmissionWithResultAsync(form.Id, new() { DraftEntryId = id, RecipientEmail = "third@example.com" });
         Check(transferResult.NotificationOutcome == HandoffNotificationOutcome.Failed, "Notification failure is exposed separately from successful transfer");
@@ -133,7 +172,7 @@ internal static class HandoffRegressionTests
         var persistedRace = await repo.GetEntryAsync(raceDraft.Id);
         Check(persistedRace is not null && (races[1] ? persistedRace.SubmittedByEmail == "race@example.com" && persistedRace.Answers["__handoff.stepId"] == "two" : persistedRace.SubmittedByEmail == "first@example.com" && persistedRace.Answers["first"] == "stale save"), "Stale loser cannot overwrite winning ownership or answers");
         users.Email = "third@example.com";
-        var finalRace = new EntryRecord { FormId = form.Id, FormVersionId = form.Versions[0].Id, Status = EntryStatus.Draft, SubmittedByEmail = users.Email, Answers = new(StringComparer.OrdinalIgnoreCase) { ["__handoff.stepId"] = "three", ["__templated.initiatorEmail"] = "first@example.com", ["last"] = "ready" } };
+        var finalRace = new EntryRecord { FormId = form.Id, FormVersionId = form.Versions[0].Id, Status = EntryStatus.Draft, SubmittedByEmail = users.Email, Answers = new(StringComparer.OrdinalIgnoreCase) { ["__handoff.stepId"] = "three", ["__templated.initiatorEmail"] = "first@example.com", ["middle"] = "done", ["stageOnly"] = "done", ["sectionOnly"] = "done", ["last"] = "ready" } };
         await repo.SaveEntryAsync(finalRace);
         repo.WriteBarrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var finalRaces = await Task.WhenAll(
@@ -165,11 +204,11 @@ internal static class HandoffRegressionTests
         await Throws(() => app.SaveDraftSubmissionAsync(badForm.Id, new()), "Invalid step configuration rejected");
 
         var plainForm = new FormAggregate { Publication = { AccessMode = FormAccessMode.Authenticated } };
-        plainForm.Versions.Add(new FormVersionRecord { VersionNumber = 1, DefinitionJson = serializer.Serialize(new FormDefinition { Title = "Original version" }) });
+        plainForm.Versions.Add(new FormVersionRecord { VersionNumber = 1, DefinitionJson = serializer.Serialize(new FormDefinition { Title = "Original version", Sections = [new FormSectionDefinition { Fields = [Field("a", "Any"), Field("b", "Any"), Field("attachment", "Any")] }] }) });
         await repo.SaveFormAsync(plainForm);
         var plain = await app.SaveDraftSubmissionAsync(plainForm.Id, new() { Answers = new() { ["a"] = "one", ["b"] = "two" }, Files = [file] });
         plain = await app.SaveDraftSubmissionAsync(plainForm.Id, new() { DraftEntryId = plain.Id, Answers = new() { ["a"] = "changed" } });
-        Check(!plain.Answers.ContainsKey("b") && plain.Files.Count == 0, "Non-workflow omitted answers and files retain replacement semantics");
+        Check(plain.Answers["b"] == "two" && plain.Files.Count == 1, "Ordinary drafts preserve omitted answers and files");
         Check(!finalizations.Events.Any(e => e.EntryId == plain.Id), "Saving a draft does not finalize it");
         var rejected = new EntryRecord { FormId = plainForm.Id, FormVersionId = plainForm.Versions[0].Id, Status = EntryStatus.Rejected, SubmittedByEmail = users.Email };
         await repo.SaveEntryAsync(rejected);
@@ -193,6 +232,10 @@ internal static class HandoffRegressionTests
         var legacySubmitted = await app.SubmitEntryAsync(legacyForm.Id, new() { DraftEntryId = legacyDraft.Id, Answers = new() { ["to"] = "second" } });
         Check(legacySubmitted.Answers["from"] == "first" && legacySubmitted.Answers["to"] == "second", "Upgraded legacy handoff remains functional");
         await TestDraftUpgradeAsync(app, repo, users, serializer);
+        await TestDraftUpgradeEditsAsync(app, repo, users, serializer);
+        await TestDraftUpgradeRoutingAsync(app, repo, users, serializer);
+        await TestDraftRouteRecoveryAsync(app, repo, users, serializer);
+        await TestNewRequiredEarlierStageAsync(app, repo, users, serializer);
         await TestUnifiedWorkflowAsync(app, repo, users, serializer, finalizations);
         await TestStageApproverAssignmentAsync(app, repo, users, serializer);
         await TestConditionalHandoffAsync(app, repo, users, serializer);
@@ -268,9 +311,11 @@ internal static class HandoffRegressionTests
         {
             Reason = "Return for correction", TargetStageId = "start", RecipientEmail = "return@example.com", RecipientDisplayName = "Return Owner"
         });
+        var storedRejection = await repo.GetEntryAsync(draft.Id);
         Check(returned.Status == EntryStatus.Draft && returned.SubmittedByEmail == "return@example.com" && returned.Answers["__handoff.stepId"] == "start" &&
-              returned.ApprovalAuditTrail.Any(audit => audit.Action == ApprovalAuditAction.StepRejected && audit.Reason == "Return for correction"),
-            "Draft rejection records the decision and assigns the explicitly selected recipient and stage");
+              storedRejection!.ApprovalAuditTrail.Any(audit => audit.Action == ApprovalAuditAction.StepRejected && audit.Reason == "Return for correction") &&
+              returned.ApprovalAuditTrail.All(audit => audit.Action != ApprovalAuditAction.StepRejected || audit.Reason is null),
+            "Draft rejection records the decision and assigns the explicitly selected recipient and stage without disclosing protected reasons");
 
         users.Email = "return@example.com";
         draft = await app.SaveDraftSubmissionAsync(form.Id, new() { DraftEntryId = draft.Id, Answers = new() { ["answer"] = "ready" } });
@@ -740,7 +785,7 @@ internal static class HandoffRegressionTests
         var original = new FormDefinition
         {
             Metadata = { ["form.settings"] = "{\"templatedFormEnabled\":true,\"handoffSteps\":[{\"id\":\"one\",\"name\":\"First\"},{\"id\":\"two\",\"name\":\"Second\"}]}" },
-            Sections = [new FormSectionDefinition { Fields = [Field("first", "Initiator"), Field("second", "Recipient"), Field("attachment", "Initiator")] }]
+            Sections = [new FormSectionDefinition { Fields = [Field("first", "Initiator"), Field("second", "Recipient"), Field("attachment", "Initiator"), Field("earlierOptional", "Initiator")] }]
         };
         var form = new FormAggregate { Publication = { AccessMode = FormAccessMode.Authenticated } };
         var v1 = new FormVersionRecord { VersionNumber = 1, DefinitionJson = serializer.Serialize(original) };
@@ -784,12 +829,10 @@ internal static class HandoffRegressionTests
         Check((await repo.GetEntryAsync(draft.Id))!.FormVersionId == v3.Id, "Failed upgrade leaves old draft unchanged");
 
         var newRequired = serializer.Deserialize(v3.DefinitionJson);
-        var earlier = Field("newRequired", "Initiator");
-        earlier.Required = true;
-        newRequired.Sections[0].Fields.Add(earlier);
+        newRequired.Sections[0].Fields.Single(f => f.Id == "earlierOptional").Required = true;
         var v5 = new FormVersionRecord { VersionNumber = 5, DefinitionJson = serializer.Serialize(newRequired) };
         form.Versions.Add(v5);
-        Check((await app.UpgradeHandoffDraftAsync(form.Id, draft.Id, v5.Id)).Draft is null, "New required earlier-stage question blocks upgrade");
+        Check((await app.UpgradeHandoffDraftAsync(form.Id, draft.Id, v5.Id)).Draft is null, "New requirement on an existing earlier-stage question blocks upgrade");
 
         var reordered = serializer.Deserialize(v3.DefinitionJson);
         reordered.Metadata["form.settings"] = "{\"templatedFormEnabled\":true,\"handoffSteps\":[{\"id\":\"two\",\"name\":\"Second\"},{\"id\":\"one\",\"name\":\"First\"}]}";
@@ -802,6 +845,208 @@ internal static class HandoffRegressionTests
         Check(fresh.Id != draft.Id && fresh.FormVersionId == v6.Id && fresh.Answers["__handoff.stepId"] == "two" && !fresh.Answers.ContainsKey("first") && fresh.Files.Count == 0, "Restart creates a separate empty first-stage draft");
         loaded = (await repo.GetEntryAsync(draft.Id))!;
         Check(loaded.FormVersionId == v3.Id && loaded.Answers["first"] == "answer" && loaded.Files.Count == 1, "Restart leaves original draft intact");
+    }
+
+    private static async Task TestDraftUpgradeEditsAsync(FormsApplicationService app, FakeRepository repo, MutableUserContext users, IFormDefinitionSerializer serializer)
+    {
+        var form = new FormAggregate { Publication = { AccessMode = FormAccessMode.Authenticated } };
+        var prefix = form.Id.ToString("N")[^6..];
+        var oldId = $"{prefix}-old-label-abc123";
+        var newId = $"{prefix}-new-label-abc123";
+        var oldOption = $"{prefix}-old-label-old-choice-def456";
+        var newOption = $"{prefix}-new-label-new-choice-def456";
+        var oldFile = $"{prefix}-old-file-ghi789";
+        var newFile = $"{prefix}-new-file-ghi789";
+        var choice = Field(oldId, "Initiator");
+        choice.Kind = FormFieldKind.Select;
+        choice.Options = [new FormFieldOption { Value = oldOption, Label = "Old choice" }];
+        var fileField = Field(oldFile, "Initiator");
+        fileField.Kind = FormFieldKind.File;
+        var removed = Field("removed", "Initiator");
+        var information = Field("info", "Initiator");
+        information.Kind = FormFieldKind.Custom;
+        information.CustomKind = "information";
+        var original = new FormDefinition
+        {
+            Title = "Original",
+            Metadata = { ["form.settings"] = "{\"templatedFormEnabled\":true,\"handoffSteps\":[{\"id\":\"one\",\"name\":\"First\"},{\"id\":\"two\",\"name\":\"Second\"}]}" },
+            Sections = [new FormSectionDefinition { Fields = [choice, fileField, Field("numeric", "Initiator"), information] }, new FormSectionDefinition { Fields = [removed, Field("removedFile", "Initiator")] }]
+        };
+        var v1 = new FormVersionRecord { VersionNumber = 1, DefinitionJson = serializer.Serialize(original) };
+        form.Versions.Add(v1);
+        await repo.SaveFormAsync(form);
+        users.Email = "upgrade-first@example.com";
+        var draft = await app.SaveDraftSubmissionAsync(form.Id, new()
+        {
+            Answers = new() { [oldId] = oldOption, ["removed"] = "retained", ["numeric"] = "42.5" },
+            Files = [new SubmittedFileInput { FieldId = oldFile, File = new StoredFile { FileName = "preserved.txt", RelativePath = "preserved.txt", Sha256 = "hash" } },
+                     new SubmittedFileInput { FieldId = "removedFile", File = new StoredFile { FileName = "archived.txt", RelativePath = "archived.txt", Sha256 = "hash2" } }]
+        });
+        await app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = draft.Id, RecipientEmail = "upgrade-next@example.com" });
+        users.Email = "upgrade-next@example.com";
+        var updated = serializer.Deserialize(v1.DefinitionJson);
+        updated.Title = "Renamed form";
+        updated.Description = "Revised description";
+        var section = updated.Sections[0];
+        section.Title = "New section title";
+        section.Description = "New section description";
+        section.Fields[0].Id = newId;
+        section.Fields[0].Label = "New label";
+        section.Fields[0].HelpText = "New hint";
+        section.Fields[0].Placeholder = "New placeholder";
+        section.Fields[0].MultiSelect = true;
+        section.Fields[0].Options[0].Value = newOption;
+        section.Fields[0].Options[0].Label = "New choice";
+        section.Fields[1].Id = newFile;
+        section.Fields.Single(f => f.Id == "numeric").Kind = FormFieldKind.Number;
+        section.Fields.Single(f => f.Id == "info").CustomKind = "heading";
+        section.Fields.Reverse();
+        updated.Sections.RemoveAt(1);
+        updated.Sections.Insert(0, new FormSectionDefinition { Title = "Added", Fields = [Field("added", "Recipient")] });
+        var v2 = new FormVersionRecord { VersionNumber = 2, DefinitionJson = serializer.Serialize(updated) };
+        form.Versions.Add(v2);
+        var result = await app.UpgradeHandoffDraftAsync(form.Id, draft.Id, v2.Id);
+        Check(result.Draft is not null, $"Presentation, reorder, addition/removal and unambiguous generated identifier changes upgrade: {result.IncompatibilityReason}");
+        var loaded = (await repo.GetEntryAsync(draft.Id))!;
+        Check(!loaded.Answers.ContainsKey(oldId) && loaded.Revisions.Any(r => r.Answers.TryGetValue(oldId, out var old) && old == oldOption) && loaded.Answers[newId] == JsonSerializer.Serialize(new[] { newOption }) && loaded.Answers["removed"] == "retained" && loaded.Answers["numeric"] == "42.5", "Upgrade archives renamed identifiers, safely converts types and retains removed answers");
+        Check(loaded.Files.Any(f => f.FieldId == newFile && f.FileName == "preserved.txt") && loaded.Files.Any(f => f.FieldId == "removedFile" && f.FileName == "archived.txt") && loaded.Answers["__handoff.assignment.one.email"] == "upgrade-first@example.com", "Upgrade remaps file metadata and preserves removed attachments and assignment");
+        await Throws(() => app.SaveDraftSubmissionAsync(form.Id, new() { DraftEntryId = draft.Id, Answers = new() { ["REMOVED"] = "tamper" } }), "Removed answers cannot be modified with different key casing");
+        await Throws(() => app.SaveDraftSubmissionAsync(form.Id, new() { DraftEntryId = draft.Id, Answers = new() { ["REMOVEDFILE"] = null } }), "Removed attachments cannot be deleted by a later participant");
+        loaded = await app.SaveDraftSubmissionAsync(form.Id, new() { DraftEntryId = draft.Id, Answers = new() { ["added"] = "later" } });
+        Check(loaded.Answers["removed"] == "retained" && loaded.Files.Count == 2 && loaded.Files.Any(f => f.FieldId == newFile), "Later draft saves preserve removed data and migrated files");
+
+        var multiple = serializer.Deserialize(v2.DefinitionJson);
+        var multiField = multiple.Sections.SelectMany(s => s.Fields).Single(f => f.Id == newId);
+        var secondOption = $"{prefix}-new-label-second-xyz123";
+        multiField.Options.Add(new FormFieldOption { Value = secondOption, Label = "Second" });
+        var v3 = new FormVersionRecord { VersionNumber = 3, DefinitionJson = serializer.Serialize(multiple) };
+        form.Versions.Add(v3);
+        Check((await app.UpgradeHandoffDraftAsync(form.Id, draft.Id, v3.Id)).Draft is not null, "Adding options is compatible");
+        await app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = draft.Id, TargetStageId = "one", RecipientEmail = "upgrade-first@example.com" });
+        users.Email = "upgrade-first@example.com";
+        await app.SaveDraftSubmissionAsync(form.Id, new() { DraftEntryId = draft.Id, Answers = new() { [newId] = JsonSerializer.Serialize(new[] { newOption, secondOption }) } });
+        await app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = draft.Id, RecipientEmail = "upgrade-next@example.com" });
+        users.Email = "upgrade-next@example.com";
+        var single = serializer.Deserialize(v3.DefinitionJson);
+        single.Sections.SelectMany(s => s.Fields).Single(f => f.Id == newId).MultiSelect = false;
+        var v4 = new FormVersionRecord { VersionNumber = 4, DefinitionJson = serializer.Serialize(single) };
+        form.Versions.Add(v4);
+        var rejected = await app.UpgradeHandoffDraftAsync(form.Id, draft.Id, v4.Id);
+        loaded = (await repo.GetEntryAsync(draft.Id))!;
+        Check(rejected.Draft is null && loaded.FormVersionId == v3.Id && loaded.Answers[newId] == JsonSerializer.Serialize(new[] { newOption, secondOption }) && loaded.Files.Count == 2, "Multiple selections cannot be reduced to one and failure leaves all data unchanged");
+
+        var ambiguous = serializer.Deserialize(v3.DefinitionJson);
+        var ambiguousSection = ambiguous.Sections.Single(s => s.Fields.Any(f => f.Id == newId));
+        ambiguousSection.Fields.Single(f => f.Id == newId).Id = $"{prefix}-first-abc123";
+        ambiguousSection.Fields.Add(Field($"{prefix}-second-abc123", "Initiator"));
+        var v5 = new FormVersionRecord { VersionNumber = 5, DefinitionJson = serializer.Serialize(ambiguous) };
+        form.Versions.Add(v5);
+        rejected = await app.UpgradeHandoffDraftAsync(form.Id, draft.Id, v5.Id);
+        Check(rejected.Draft is null && rejected.IncompatibilityReason?.Contains("ambiguous", StringComparison.OrdinalIgnoreCase) == true && (await repo.GetEntryAsync(draft.Id))!.FormVersionId == v3.Id, "Ambiguous generated suffixes never guess a mapping or mutate the draft");
+    }
+
+    private static async Task TestDraftUpgradeRoutingAsync(FormsApplicationService app, FakeRepository repo, MutableUserContext users, IFormDefinitionSerializer serializer)
+    {
+        var form = new FormAggregate { Publication = { AccessMode = FormAccessMode.Authenticated } };
+        var prefix = form.Id.ToString("N")[^6..];
+        var oldId = $"{prefix}-old-aaa111";
+        var newId = $"{prefix}-new-aaa111";
+        var oldValue = $"{prefix}-old-yes-bbb222";
+        var newValue = $"{prefix}-new-yes-bbb222";
+        var field = Field(oldId, "Initiator");
+        field.Kind = FormFieldKind.Select;
+        field.Options = [new FormFieldOption { Value = oldValue, Label = "Yes" }];
+        var condition = new VisibilityConditionDefinition { Rules = [new VisibilityRuleDefinition { FieldId = oldId, Operator = VisibilityRuleOperator.Equals, Value = oldValue }] };
+        var definition = new FormDefinition
+        {
+            Metadata = { ["form.settings"] = JsonSerializer.Serialize(new { templatedFormEnabled = true, handoffSteps = new object[] { new { id = "one", name = "One" }, new { id = "two", name = "Two", condition } } }) },
+            Sections = [new FormSectionDefinition { Fields = [field] }]
+        };
+        var v1 = new FormVersionRecord { VersionNumber = 1, DefinitionJson = serializer.Serialize(definition) };
+        form.Versions.Add(v1);
+        await repo.SaveFormAsync(form);
+        users.Email = "route-first@example.com";
+        var draft = await app.SaveDraftSubmissionAsync(form.Id, new() { Answers = new() { [oldId] = oldValue } });
+        await app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = draft.Id, RecipientEmail = "route-next@example.com" });
+        users.Email = "route-next@example.com";
+        var current = serializer.Deserialize(v1.DefinitionJson);
+        current.Sections[0].Fields[0].Id = newId;
+        current.Sections[0].Fields[0].Options[0].Value = newValue;
+        var settings = JsonNode.Parse(current.Metadata["form.settings"])!;
+        settings["handoffSteps"]![1]!["condition"]!["Rules"]![0]!["FieldId"] = newId;
+        settings["handoffSteps"]![1]!["condition"]!["Rules"]![0]!["Value"] = newValue;
+        current.Metadata["form.settings"] = settings.ToJsonString();
+        var v2 = new FormVersionRecord { VersionNumber = 2, DefinitionJson = serializer.Serialize(current) };
+        form.Versions.Add(v2);
+        var upgrade = await app.UpgradeHandoffDraftAsync(form.Id, draft.Id, v2.Id);
+        Check(upgrade.Draft?.Answers[newId] == newValue, $"Equivalent renamed routing references remain compatible: {upgrade.IncompatibilityReason}");
+        await Throws(() => app.SaveDraftSubmissionAsync(form.Id, new() { DraftEntryId = draft.Id, Answers = new() { [newId] = "tamper" } }), "Renamed earlier-stage answers remain protected");
+    }
+
+    private static async Task TestDraftRouteRecoveryAsync(FormsApplicationService app, FakeRepository repo, MutableUserContext users, IFormDefinitionSerializer serializer)
+    {
+        var oldSlug = $"old-{Guid.NewGuid():N}";
+        var newSlug = $"new-{Guid.NewGuid():N}";
+        var definition = new FormDefinition
+        {
+            Metadata = { ["form.settings"] = "{\"templatedFormEnabled\":true,\"handoffSteps\":[{\"id\":\"one\",\"name\":\"First\"},{\"id\":\"two\",\"name\":\"Second\"}]}" },
+            Sections = [new FormSectionDefinition { Fields = [Field("answer", "Initiator")] }]
+        };
+        var form = new FormAggregate { Publication = { AccessMode = FormAccessMode.Authenticated, Slug = oldSlug } };
+        form.Versions.Add(new FormVersionRecord { VersionNumber = 1, DefinitionJson = serializer.Serialize(definition) });
+        await repo.SaveFormAsync(form);
+        users.Email = "route-origin@example.com";
+        var draft = await app.SaveDraftSubmissionAsync(form.Id, new() { Answers = new() { ["answer"] = "private" } });
+        await app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = draft.Id, RecipientEmail = "route-owner@example.com" });
+        form.Publication.Slug = newSlug;
+        var other = new FormAggregate { Publication = { AccessMode = FormAccessMode.Authenticated, Slug = oldSlug } };
+        other.Versions.Add(new FormVersionRecord { VersionNumber = 1, DefinitionJson = serializer.Serialize(definition) });
+        await repo.SaveFormAsync(other);
+        Check(await app.ResolveHandoffDraftRouteAsync(draft.Id) is null, "Former participant cannot resolve a transferred draft");
+        users.Email = "route-owner@example.com";
+        var route = await app.ResolveHandoffDraftRouteAsync(draft.Id);
+        Check(route?.FormId == form.Id && route.Slug == newSlug && route.FormId != other.Id, "Draft route ignores an old slug now owned by a different form");
+        Check(await app.ResolveHandoffDraftRouteAsync(Guid.NewGuid()) is null, "Unknown draft has the same empty result as an unauthorized draft");
+        users.Authenticated = false;
+        Check(await app.ResolveHandoffDraftRouteAsync(draft.Id) is null, "Anonymous users cannot resolve a draft route");
+        users.Authenticated = true;
+        var stored = (await repo.GetEntryAsync(draft.Id))!;
+        stored.Status = EntryStatus.Submitted;
+        await repo.SaveEntryAsync(stored);
+        Check(await app.ResolveHandoffDraftRouteAsync(draft.Id) is null, "A submitted entry is not a recoverable draft");
+    }
+
+    private static async Task TestNewRequiredEarlierStageAsync(FormsApplicationService app, FakeRepository repo, MutableUserContext users, IFormDefinitionSerializer serializer)
+    {
+        var definition = new FormDefinition
+        {
+            Metadata = { ["form.settings"] = "{\"templatedFormEnabled\":true,\"handoffSteps\":[{\"id\":\"one\",\"name\":\"First\"},{\"id\":\"two\",\"name\":\"Second\"}]}" },
+            Sections = [new FormSectionDefinition { Fields = [Field("existing", "Initiator")] }]
+        };
+        var form = new FormAggregate { Publication = { AccessMode = FormAccessMode.Authenticated } };
+        var v1 = new FormVersionRecord { VersionNumber = 1, DefinitionJson = serializer.Serialize(definition) };
+        form.Versions.Add(v1);
+        await repo.SaveFormAsync(form);
+        users.Email = "required-first@example.com";
+        var draft = await app.SaveDraftSubmissionAsync(form.Id, new() { Answers = new() { ["existing"] = "preserved" } });
+        await app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = draft.Id, RecipientEmail = "required-second@example.com" });
+        var newDefinition = serializer.Deserialize(v1.DefinitionJson);
+        var added = Field("addedRequired", "Initiator");
+        added.Required = true;
+        newDefinition.Sections.Add(new FormSectionDefinition { Fields = [added] });
+        var v2 = new FormVersionRecord { VersionNumber = 2, DefinitionJson = serializer.Serialize(newDefinition) };
+        form.Versions.Add(v2);
+        users.Email = "required-second@example.com";
+        var upgraded = await app.UpgradeHandoffDraftAsync(form.Id, draft.Id, v2.Id);
+        Check(upgraded.Draft?.Answers["existing"] == "preserved", "New required earlier-stage section upgrades without losing answers");
+        await Throws(() => app.SubmitEntryAsync(form.Id, new() { DraftEntryId = draft.Id }), "New earlier-stage required answer cannot be bypassed at submission");
+        await app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = draft.Id, TargetStageId = "one", RecipientEmail = "required-first@example.com" });
+        users.Email = "required-first@example.com";
+        await app.SaveDraftSubmissionAsync(form.Id, new() { DraftEntryId = draft.Id, Answers = new() { ["addedRequired"] = "answered" } });
+        await app.TransferDraftSubmissionAsync(form.Id, new() { DraftEntryId = draft.Id, RecipientEmail = "required-second@example.com" });
+        users.Email = "required-second@example.com";
+        var submitted = await app.SubmitEntryAsync(form.Id, new() { DraftEntryId = draft.Id });
+        Check(submitted.Answers["addedRequired"] == "answered" && submitted.Answers["existing"] == "preserved", "Returning to earlier stage completes new required question");
     }
 
     private static async Task TestApprovalReturnOrderAsync(FormsApplicationService app, FakeRepository repo, MutableUserContext users, IFormDefinitionSerializer serializer)
@@ -907,6 +1152,7 @@ internal static class HandoffRegressionTests
     private sealed class MutableUserContext : ICurrentUserContext
     {
         public string Email { get; set; } = "";
-        public UserProfile GetCurrentUser() => new() { UserId = Guid.Parse("e57747ad-83ef-43f1-a0b0-df913e572c77"), IsAuthenticated = true, Email = Email, DisplayName = Email, Roles = [FormPermissionRole.Submitter] };
+        public bool Authenticated { get; set; } = true;
+        public UserProfile GetCurrentUser() => new() { UserId = Guid.Parse("e57747ad-83ef-43f1-a0b0-df913e572c77"), IsAuthenticated = Authenticated, Email = Email, DisplayName = Email, Roles = [FormPermissionRole.Submitter] };
     }
 }

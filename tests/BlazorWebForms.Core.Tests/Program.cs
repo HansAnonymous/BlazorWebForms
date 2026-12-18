@@ -5,21 +5,47 @@ using BlazorWebForms.Core.Services;
 using Microsoft.Extensions.DependencyInjection;
 using DemoFormFactory = BlazorWebForms.Core.Tests.TravelTestFormFactory;
 
+if (args.Contains("--select"))
+{
+    await SelectRegressionTests.RunAsync();
+    return;
+}
+
+if (args.Contains("--conversation"))
+{
+    await WorkflowConversationRegressionTests.RunAsync();
+    return;
+}
+if (args.Contains("--management-approvers"))
+{
+    await ManagementApproverRegressionTests.RunAsync();
+    return;
+}
 if (args.Contains("--workflow-actions"))
 {
     await WorkflowActionRegressionTests.RunAsync();
     return;
 }
+if (args.Contains("--ordinary-upgrade"))
+{
+    await OrdinaryDraftUpgradeRegressionTests.RunAsync();
+    return;
+}
 
+await OrdinaryDraftUpgradeRegressionTests.RunAsync();
+await ManagementApproverRegressionTests.RunAsync();
 await DurationRegressionTests.RunAsync();
 if (args.Contains("--duration")) return;
 await WorkflowActionRegressionTests.RunAsync();
 
 await HandoffRegressionTests.RunAsync();
+await WorkflowConversationRegressionTests.RunAsync();
 if (args.Contains("--handoff"))
 {
     return;
 }
+
+await SelectRegressionTests.RunAsync();
 
 var services = new ServiceCollection();
 var primaryNotifier = new FakeEmailNotifier();
@@ -685,7 +711,7 @@ var finalizedFromDraft = await app.SubmitEntryAsync(form.Id, new SubmitEntryRequ
     ]
 });
 Assert(finalizedFromDraft.Status == EntryStatus.NeedsApproval, "Final submit can transition a draft to submitted workflow.");
-Assert(finalizedFromDraft.Files.All(file => file.RevisionNumber == finalizedFromDraft.Revisions.Count), "Submitted file metadata keeps revision linkage.");
+Assert(finalizedFromDraft.Files.Count == draftUpdated.Files.Count && finalizedFromDraft.Files.All(file => draftUpdated.Files.Any(prior => prior.Id == file.Id && prior.RevisionNumber == file.RevisionNumber)), "Submitted files preserve their original upload revision linkage.");
 
 var staleDraftStoredFile = await app.StoreFileAsync(new FileUploadRequest
 {

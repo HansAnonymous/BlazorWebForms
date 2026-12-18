@@ -98,8 +98,21 @@ public class EntryEntity
     public ICollection<EntryRevisionEntity> Revisions { get; set; } = new List<EntryRevisionEntity>();
     public ICollection<ApprovalStepEntity> ApprovalSteps { get; set; } = new List<ApprovalStepEntity>();
     public ICollection<ApprovalAuditEventEntity> ApprovalAuditTrail { get; set; } = new List<ApprovalAuditEventEntity>();
+    public ICollection<WorkflowConversationMessageEntity> ConversationMessages { get; set; } = new List<WorkflowConversationMessageEntity>();
     public ICollection<EntrySearchIndexEntity> SearchIndexEntries { get; set; } = new List<EntrySearchIndexEntity>();
     public ICollection<EntryFileMetadataEntity> Files { get; set; } = new List<EntryFileMetadataEntity>();
+}
+
+public class WorkflowConversationMessageEntity
+{
+    public Guid Id { get; set; }
+    public Guid EntryId { get; set; }
+    public EntryEntity? Entry { get; set; }
+    public string StageId { get; set; } = string.Empty;
+    public string AuthorEmail { get; set; } = string.Empty;
+    public string AuthorName { get; set; } = string.Empty;
+    public string Body { get; set; } = string.Empty;
+    public DateTimeOffset CreatedUtc { get; set; }
 }
 
 public class EntryRevisionEntity

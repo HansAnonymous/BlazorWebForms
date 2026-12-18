@@ -133,6 +133,7 @@ public sealed class EntryRecord
     public List<EntryRevisionRecord> Revisions { get; set; } = [];
     public List<ApprovalStepRecord> ApprovalSteps { get; set; } = [];
     public List<ApprovalAuditEvent> ApprovalAuditTrail { get; set; } = [];
+    public List<WorkflowConversationMessage> ConversationMessages { get; set; } = [];
     /// <summary>
     /// Computed quiz/scoring total. Populated at submission time when the form definition has
     /// <c>IsQuizMode = true</c>.
@@ -143,6 +144,16 @@ public sealed class EntryRecord
     /// Null when quiz mode is off or no pass score is configured.
     /// </summary>
     public bool? QuizPassed { get; set; }
+}
+
+public sealed class WorkflowConversationMessage
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public string StageId { get; set; } = string.Empty;
+    public string AuthorEmail { get; set; } = string.Empty;
+    public string AuthorName { get; set; } = string.Empty;
+    public string Body { get; set; } = string.Empty;
+    public DateTimeOffset CreatedUtc { get; set; } = DateTimeOffset.UtcNow;
 }
 
 public sealed class EntryFileRecord

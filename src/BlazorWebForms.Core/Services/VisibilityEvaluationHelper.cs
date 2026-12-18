@@ -5,6 +5,29 @@ namespace BlazorWebForms.Core.Services;
 
 public static class VisibilityEvaluationHelper
 {
+    public const string CurrentHandoffStageFieldId = "__handoff.stepId";
+
+    public static IReadOnlyDictionary<string, string?> WithHandoffStage(IReadOnlyDictionary<string, string?> answers, string? stageId)
+    {
+        var result = new Dictionary<string, string?>(answers, StringComparer.OrdinalIgnoreCase);
+        if (stageId is null) result.Remove(CurrentHandoffStageFieldId);
+        else result[CurrentHandoffStageFieldId] = stageId;
+        return result;
+    }
+
+    public static bool IsVisibleForAnyHandoffStage(IConditionEvaluator evaluator, VisibilityConditionDefinition? condition,
+        IReadOnlyDictionary<string, string?> answers, IReadOnlyList<string> stageIds) =>
+        stageIds.Count == 0 ? evaluator.IsVisible(condition, answers) :
+            stageIds.Any(stageId => evaluator.IsVisible(condition, WithHandoffStage(answers, stageId)));
+
+    public static bool IsFieldVisibleForAnyHandoffStage(IConditionEvaluator evaluator, VisibilityConditionDefinition? sectionCondition,
+        VisibilityConditionDefinition? fieldCondition, IReadOnlyDictionary<string, string?> answers, IReadOnlyList<string> stageIds)
+    {
+        bool IsVisible(IReadOnlyDictionary<string, string?> values) =>
+            evaluator.IsVisible(sectionCondition, values) && evaluator.IsVisible(fieldCondition, values);
+        return stageIds.Count == 0 ? IsVisible(answers) : stageIds.Any(stageId => IsVisible(WithHandoffStage(answers, stageId)));
+    }
+
     public static bool IsSectionVisible(
         IConditionEvaluator evaluator,
         FormSectionDefinition section,

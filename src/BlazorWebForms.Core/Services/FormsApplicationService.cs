@@ -9,7 +9,7 @@ using System.Text.RegularExpressions;
 
 namespace BlazorWebForms.Core.Services;
 
-public sealed class FormsApplicationService(
+public sealed partial class FormsApplicationService(
     IFormsRepository repository,
     IFormDefinitionSerializer serializer,
     IPermissionEvaluator permissionEvaluator,
@@ -29,7 +29,8 @@ public sealed class FormsApplicationService(
     IFormAnalyticsStore analyticsStore,
     ILogger<FormsApplicationService> logger,
     IEnumerable<IEntryFinalizationHandler>? finalizationHandlers = null,
-    WorkflowActionDispatcher? workflowActionDispatcher = null)
+    WorkflowActionDispatcher? workflowActionDispatcher = null,
+    IManagementApproverResolver? managementApproverResolver = null)
 {
     private const int DefaultAdminEntryPageSize = 100;
 
@@ -39,7 +40,7 @@ public sealed class FormsApplicationService(
         {
             try
             {
-                await handler.HandleAsync(form, definition, entry, cancellationToken);
+                await handler.HandleAsync(form, definition, ProtectConversation(entry), cancellationToken);
             }
             catch (Exception ex)
             {
@@ -69,7 +70,7 @@ public sealed class FormsApplicationService(
         var dashboard = new DashboardViewModel
         {
             Forms = forms.OrderBy(f => f.Name).ToList(),
-            RecentEntries = entries.OrderByDescending(e => e.SubmittedUtc).ToList(),
+            RecentEntries = entries.OrderByDescending(e => e.SubmittedUtc).Select(entry => ProtectConversation(entry)).ToList(),
             CurrentUser = user
         };
 
@@ -726,14 +727,16 @@ public sealed class FormsApplicationService(
         }
 
         var steps = templatedEnabled ? GetHandoffSteps(definition) : [];
-        if (draft is not null && (templatedEnabled || HasWorkflowMetadata(draft.Answers)))
+        if (draft is not null)
         {
+            EnsureWorkflowIdentity(user);
             EnsureDraftVersion(draft, version);
-            if (!templatedEnabled) throw new InvalidOperationException("The draft's handoff workflow is no longer available.");
+            if (!templatedEnabled && HasWorkflowMetadata(draft.Answers)) throw new InvalidOperationException("The draft's handoff workflow is no longer available.");
         }
         RejectReservedFileFields(request.Files);
         var expectedToken = draft?.ConcurrencyToken?.ToArray();
-        var normalizedAnswers = templatedEnabled ? MergeAnswers(draft?.Answers, request.Answers) : new Dictionary<string, string?>(request.Answers, StringComparer.OrdinalIgnoreCase);
+        if (draft is not null) EnforceRetainedWorkflowData(definition, draft, request.Answers, request.Files);
+        var normalizedAnswers = draft is not null || templatedEnabled ? MergeAnswers(draft?.Answers, request.Answers) : new Dictionary<string, string?>(request.Answers, StringComparer.OrdinalIgnoreCase);
         if (templatedEnabled)
         {
             EnsureWorkflowIdentity(user);
@@ -755,6 +758,9 @@ public sealed class FormsApplicationService(
                 var recipientEmail = ResolveTemplatedMetadataValue(normalizedAnswers, draft?.Answers, TemplatedRecipientEmailKey);
                 if (draft is null || string.IsNullOrWhiteSpace(recipientEmail) || !string.Equals(recipientEmail, user.Email, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("Only the handoff recipient can submit this templated form.");
+                EnsureRequiredHandoffFields(definition, steps, "Initiator", normalizedAnswers);
+                ValidateDurationAnswers(definition, normalizedAnswers, "Initiator", steps);
+                ValidateSelectAnswers(definition, normalizedAnswers, "Initiator", steps);
             }
             EnforceTemplatedFieldPermissions(definition, actorRole, steps, normalizedAnswers, draft?.Answers, request.Files);
             EnforceFileRemovalPermissions(definition, actorRole, steps, request.Answers, draft?.Files);
@@ -765,9 +771,15 @@ public sealed class FormsApplicationService(
         }
 
         if (templatedEnabled && steps.Count > 0)
+        {
             ValidateDurationAnswers(definition, normalizedAnswers, ResolveHandoffStep(steps, draft?.Answers), steps);
+            ValidateSelectAnswers(definition, normalizedAnswers, ResolveHandoffStep(steps, draft?.Answers), steps);
+        }
         else
+        {
             ValidateDurationAnswers(definition, normalizedAnswers);
+            ValidateSelectAnswers(definition, normalizedAnswers);
+        }
 
         var answersChanged = draft is not null &&
             (!AnswerSetsEqual(draft.Answers, normalizedAnswers) || SubmittedFilesChanged(draft.Files, request.Files, request.Answers));
@@ -792,7 +804,7 @@ public sealed class FormsApplicationService(
         // ── Formula / calculated fields ──────────────────────────────────────
         ApplyFormulaFields(definition, entry.Answers);
 
-        var approvalSteps = BuildApprovalSteps(request, definition, entry.Answers);
+        var approvalSteps = await BuildApprovalStepsAsync(request, definition, entry.Answers, user, cancellationToken);
         var preSubmissionSteps = approvalSteps.Where(step => step.IsPreSubmission).ToList();
         PreserveApprovalDecisions(preSubmissionSteps, previousApprovalSteps, answersChanged);
         if (preSubmissionSteps.Any(step => step.Status != ApprovalStepStatus.Approved))
@@ -810,7 +822,7 @@ public sealed class FormsApplicationService(
         var revisionNumber = entry.Revisions.Count + 1;
 
         entry.SearchIndex = SearchIndexBuilder.Build(definition, entry.Answers);
-        entry.Files = templatedEnabled ? MergeFiles(draft?.Files, request.Files, request.Answers, user, revisionNumber) : EntryFileMapper.MapFiles(request.Files, user.UserId, user.Email, revisionNumber);
+        entry.Files = draft is not null || templatedEnabled ? MergeFiles(draft?.Files, request.Files, request.Answers, user, revisionNumber) : EntryFileMapper.MapFiles(request.Files, user.UserId, user.Email, revisionNumber);
         EntryFileMapper.ApplyFileAnswers(entry.Answers, request.Files);
 
         entry.Revisions.Add(new EntryRevisionRecord
@@ -832,13 +844,13 @@ public sealed class FormsApplicationService(
 
         if (entry.Status == EntryStatus.NeedsApproval && entry.ApprovalSteps.All(step => step.IsPreSubmission))
         {
-            if (templatedEnabled && draft is not null) await SaveWorkflowDraftAsync(entry, expectedToken, cancellationToken);
+            if (draft is not null) await SaveWorkflowDraftAsync(entry, expectedToken, cancellationToken);
             else await repository.SaveEntryAsync(entry, cancellationToken);
             metadataCache.InvalidateForms();
             await NotifyPendingApproverAssignmentsAsync(form, entry, cancellationToken);
             return new FormSubmissionResult
             {
-                Entry = entry,
+                Entry = ProtectConversation(entry),
                 Score = entry.Score,
                 QuizPassed = entry.QuizPassed,
                 ConfirmationMessage = form.Publication.ConfirmationMessage,
@@ -846,14 +858,14 @@ public sealed class FormsApplicationService(
             };
         }
 
-        if (templatedEnabled && draft is not null) await SaveWorkflowDraftAsync(entry, expectedToken, cancellationToken);
+        if (draft is not null) await SaveWorkflowDraftAsync(entry, expectedToken, cancellationToken);
         else await repository.SaveEntryAsync(entry, cancellationToken);
         metadataCache.InvalidateForms();
         if (entry.Status == EntryStatus.Submitted)
             await NotifyEntryFinalizedAsync(form, definition, entry, cancellationToken);
         await emailNotifier.NotifyManagersAsync(form, entry, cancellationToken);
         await NotifyPendingApproverAssignmentsAsync(form, entry, cancellationToken);
-        await webhookDispatcher.DispatchAsync(form, WebhookTriggerEvent.EntrySubmitted, entry, cancellationToken);
+        await webhookDispatcher.DispatchAsync(form, WebhookTriggerEvent.EntrySubmitted, ProtectConversation(entry), cancellationToken);
 
         var completionTime = entry.StartedUtc.HasValue
             ? (TimeSpan?)(entry.SubmittedUtc - entry.StartedUtc.Value)
@@ -862,7 +874,7 @@ public sealed class FormsApplicationService(
 
         return new FormSubmissionResult
         {
-            Entry = entry,
+            Entry = ProtectConversation(entry),
             Score = entry.Score,
             QuizPassed = entry.QuizPassed,
             ConfirmationMessage = form.Publication.ConfirmationMessage,
@@ -923,14 +935,16 @@ public sealed class FormsApplicationService(
         var templatedEnabled = IsTemplatedFormEnabled(definition);
 
         var steps = templatedEnabled ? GetHandoffSteps(definition) : [];
-        if (!isNewEntry && (templatedEnabled || HasWorkflowMetadata(entry.Answers)))
+        if (!isNewEntry)
         {
+            EnsureWorkflowIdentity(user);
             EnsureDraftVersion(entry, version);
-            if (!templatedEnabled) throw new InvalidOperationException("The draft's handoff workflow is no longer available.");
+            if (!templatedEnabled && HasWorkflowMetadata(entry.Answers)) throw new InvalidOperationException("The draft's handoff workflow is no longer available.");
         }
         RejectReservedFileFields(request.Files);
         var expectedToken = isNewEntry ? null : entry.ConcurrencyToken?.ToArray();
-        var normalizedAnswers = templatedEnabled ? MergeAnswers(entry.Answers, request.Answers) : new Dictionary<string, string?>(request.Answers, StringComparer.OrdinalIgnoreCase);
+        if (!isNewEntry) EnforceRetainedWorkflowData(definition, entry, request.Answers, request.Files);
+        var normalizedAnswers = !isNewEntry || templatedEnabled ? MergeAnswers(entry.Answers, request.Answers) : new Dictionary<string, string?>(request.Answers, StringComparer.OrdinalIgnoreCase);
         if (templatedEnabled)
         {
             EnsureWorkflowIdentity(user);
@@ -967,13 +981,13 @@ public sealed class FormsApplicationService(
         entry.SearchIndex = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var revisionNumber = entry.Revisions.Count + 1;
 
-        entry.Files = templatedEnabled ? MergeFiles(entry.Files, request.Files, request.Answers, user, revisionNumber) : EntryFileMapper.MapFiles(request.Files, user.UserId, user.Email, revisionNumber);
+        entry.Files = !isNewEntry || templatedEnabled ? MergeFiles(entry.Files, request.Files, request.Answers, user, revisionNumber) : EntryFileMapper.MapFiles(request.Files, user.UserId, user.Email, revisionNumber);
         EntryFileMapper.ApplyFileAnswers(entry.Answers, request.Files);
 
         if (templatedEnabled) ApplyFormulaFields(definition, entry.Answers);
         entry.SearchIndex = SearchIndexBuilder.Build(definition, entry.Answers);
 
-        var draftApprovalSteps = BuildApprovalSteps(new SubmitEntryRequest { Approvers = request.Approvers }, definition, entry.Answers, allowUnassignedStage: true)
+        var draftApprovalSteps = (await BuildApprovalStepsAsync(new SubmitEntryRequest { Approvers = request.Approvers }, definition, entry.Answers, user, cancellationToken, allowUnassignedStage: true))
             .Where(step => step.IsPreSubmission)
             .ToList();
         PreserveApprovalDecisions(draftApprovalSteps, previousApprovalSteps, answersChanged);
@@ -987,14 +1001,14 @@ public sealed class FormsApplicationService(
             Answers = new Dictionary<string, string?>(entry.Answers, StringComparer.OrdinalIgnoreCase)
         });
 
-        if (templatedEnabled && !isNewEntry) await SaveWorkflowDraftAsync(entry, expectedToken, cancellationToken);
+        if (!isNewEntry) await SaveWorkflowDraftAsync(entry, expectedToken, cancellationToken);
         else await repository.SaveEntryAsync(entry, cancellationToken);
         metadataCache.InvalidateForms();
         if (entry.ApprovalSteps.Count > 0)
         {
             await NotifyPendingApproverAssignmentsAsync(form, entry, cancellationToken);
         }
-        return entry;
+        return ProtectConversation(entry);
     }
 
     public async Task<EntryRecord> TransferDraftSubmissionAsync(Guid formId, TransferDraftSubmissionRequest request, CancellationToken cancellationToken = default) =>
@@ -1050,6 +1064,7 @@ public sealed class FormsApplicationService(
                 EnsureRequiredHandoffFields(definition, steps, currentStep!, draft.Answers);
             }
             ValidateDurationAnswers(definition, draft.Answers, currentStep ?? "Initiator", steps);
+            ValidateSelectAnswers(definition, draft.Answers, currentStep ?? "Initiator", steps);
         }
 
         var recipientEmail = (request.RecipientEmail ?? string.Empty).Trim();
@@ -1113,7 +1128,7 @@ public sealed class FormsApplicationService(
             logger.LogError(ex, "Draft {DraftId} was transferred but the handoff notification could not be delivered.", draft.Id);
             outcome = HandoffNotificationOutcome.Failed;
         }
-        return new DraftTransferResult { Draft = draft, NotificationOutcome = outcome };
+        return new DraftTransferResult { Draft = ProtectConversation(draft), NotificationOutcome = outcome };
     }
 
     public async Task<EntryRecord?> GetDraftSubmissionAsync(Guid formId, CancellationToken cancellationToken = default)
@@ -1126,7 +1141,8 @@ public sealed class FormsApplicationService(
             throw new InvalidOperationException("Current user cannot access draft submissions for this form.");
         }
 
-        return await repository.GetDraftEntryAsync(formId, user.Email, cancellationToken);
+        var draft = await repository.GetDraftEntryAsync(formId, user.Email, cancellationToken);
+        return draft is null ? null : ProtectConversation(draft);
     }
 
     public async Task<EntryRecord?> GetDraftSubmissionAsync(Guid formId, Guid draftEntryId, CancellationToken cancellationToken = default)
@@ -1140,10 +1156,51 @@ public sealed class FormsApplicationService(
         if (draft is null || draft.FormId != formId || draft.Status != EntryStatus.Draft ||
             !string.Equals(draft.SubmittedByEmail, user.Email, StringComparison.OrdinalIgnoreCase))
             return null;
-        return draft;
+        return ProtectConversation(draft);
     }
 
-    public async Task<DraftUpgradeResult> UpgradeHandoffDraftAsync(Guid formId, Guid draftId, Guid expectedVersionId, CancellationToken cancellationToken = default)
+    /// <summary>Resolve an explicit draft link without trusting its possibly stale or reassigned slug.</summary>
+    public Task<DraftRoute?> ResolveDraftRouteAsync(Guid draftId, CancellationToken cancellationToken = default) =>
+        ResolveDraftRouteCoreAsync(draftId, handoffOnly: false, cancellationToken);
+
+    /// <summary>Resolve an existing handoff link without trusting its possibly stale or reassigned slug.</summary>
+    public async Task<HandoffDraftRoute?> ResolveHandoffDraftRouteAsync(Guid draftId, CancellationToken cancellationToken = default)
+    {
+        var route = await ResolveDraftRouteCoreAsync(draftId, handoffOnly: true, cancellationToken);
+        return route is null ? null : new HandoffDraftRoute { FormId = route.FormId, Slug = route.Slug };
+    }
+
+    private async Task<DraftRoute?> ResolveDraftRouteCoreAsync(Guid draftId, bool handoffOnly, CancellationToken cancellationToken)
+    {
+        var user = currentUserContext.GetCurrentUser();
+        if (!user.IsAuthenticated || string.IsNullOrWhiteSpace(user.Email)) return null;
+        var draft = await repository.GetEntryAsync(draftId, cancellationToken);
+        if (draft is null || draft.Status != EntryStatus.Draft ||
+            !string.Equals(draft.SubmittedByEmail, user.Email, StringComparison.OrdinalIgnoreCase)) return null;
+        var form = await repository.GetFormAsync(draft.FormId, cancellationToken);
+        if (form is null || form.Versions.Count == 0 || !permissionEvaluator.CanSubmitForm(form, user) ||
+            string.IsNullOrWhiteSpace(form.Publication.Slug)) return null;
+        var draftVersion = form.Versions.FirstOrDefault(v => v.Id == draft.FormVersionId);
+        if (draftVersion is null) return null;
+        try
+        {
+            if (handoffOnly && !IsTemplatedFormEnabled(serializer.Deserialize(draftVersion.DefinitionJson))) return null;
+        }
+        catch (InvalidOperationException) { return null; }
+        catch (JsonException) { return null; }
+        var published = await repository.GetFormBySlugAsync(form.Publication.Slug, cancellationToken);
+        if (published is null || published.Id != form.Id || published.Versions.Count == 0) return null;
+        return new DraftRoute { FormId = form.Id, Slug = form.Publication.Slug };
+    }
+
+    public Task<DraftUpgradeResult> UpgradeHandoffDraftAsync(Guid formId, Guid draftId, Guid expectedVersionId, CancellationToken cancellationToken = default) =>
+        UpgradeDraftCoreAsync(formId, draftId, expectedVersionId, handoff: true, cancellationToken);
+
+    /// <summary>Safely upgrades an authenticated owner's ordinary draft to the expected published version.</summary>
+    public Task<DraftUpgradeResult> UpgradeDraftAsync(Guid formId, Guid draftId, Guid expectedVersionId, CancellationToken cancellationToken = default) =>
+        UpgradeDraftCoreAsync(formId, draftId, expectedVersionId, handoff: false, cancellationToken);
+
+    private async Task<DraftUpgradeResult> UpgradeDraftCoreAsync(Guid formId, Guid draftId, Guid expectedVersionId, bool handoff, CancellationToken cancellationToken)
     {
         var form = await repository.GetFormAsync(formId, cancellationToken)
                    ?? throw new InvalidOperationException("Form not found.");
@@ -1160,20 +1217,40 @@ public sealed class FormsApplicationService(
                       ?? throw new InvalidOperationException("Form has not been published.");
         if (version.Id != expectedVersionId)
             throw new InvalidOperationException("The form was published again. Reload and try again.");
-        if (draft.FormVersionId == version.Id) return new DraftUpgradeResult { Draft = draft };
         var previousVersion = form.Versions.FirstOrDefault(v => v.Id == draft.FormVersionId);
         if (previousVersion is null)
             return new DraftUpgradeResult { IncompatibilityReason = "The previous form version is unavailable." };
 
         var previous = serializer.Deserialize(previousVersion.DefinitionJson);
         var current = serializer.Deserialize(version.DefinitionJson);
-        var reason = GetHandoffUpgradeIncompatibility(previous, current, draft, user);
+        if (IsTemplatedFormEnabled(previous) != handoff || IsTemplatedFormEnabled(current) != handoff ||
+            (!handoff && HasWorkflowMetadata(draft.Answers)))
+            return new DraftUpgradeResult { IncompatibilityReason = "The draft's workflow type has changed or does not match the upgrade operation." };
+        if (current.FormType == FormType.Guide)
+            return new DraftUpgradeResult { IncompatibilityReason = "The updated form no longer accepts responses." };
+        if (draft.FormVersionId == version.Id) return new DraftUpgradeResult { Draft = ProtectConversation(draft) };
+        var upgradedAnswers = new Dictionary<string, string?>(draft.Answers, StringComparer.OrdinalIgnoreCase);
+        var fieldRenames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var reason = handoff
+            ? GetHandoffUpgradeIncompatibility(previous, current, draft, user, upgradedAnswers, fieldRenames)
+            : GetOrdinaryUpgradeIncompatibility(previous, current, draft, upgradedAnswers, fieldRenames);
         if (reason is not null) return new DraftUpgradeResult { IncompatibilityReason = reason };
 
         var token = draft.ConcurrencyToken?.ToArray();
+        var latestRevision = draft.Revisions.OrderByDescending(r => r.RevisionNumber).FirstOrDefault();
+        if (latestRevision is null || !AnswerSetsEqual(latestRevision.Answers, draft.Answers))
+            draft.Revisions.Add(new EntryRevisionRecord
+            {
+                RevisionNumber = draft.Revisions.Count + 1,
+                EditedBy = user.DisplayName,
+                EditedUtc = DateTimeOffset.UtcNow,
+                Answers = new Dictionary<string, string?>(draft.Answers, StringComparer.OrdinalIgnoreCase)
+            });
         draft.FormVersionId = version.Id;
         draft.SubmittedUtc = DateTimeOffset.UtcNow;
-        ApplyFormulaFields(current, draft.Answers);
+        draft.Answers = upgradedAnswers;
+        foreach (var file in draft.Files)
+            if (fieldRenames.TryGetValue(file.FieldId, out var newFieldId)) file.FieldId = newFieldId;
         draft.SearchIndex = SearchIndexBuilder.Build(current, draft.Answers);
         draft.Revisions.Add(new EntryRevisionRecord
         {
@@ -1184,7 +1261,7 @@ public sealed class FormsApplicationService(
         });
         await SaveWorkflowDraftAsync(draft, token, cancellationToken);
         metadataCache.InvalidateForms();
-        return new DraftUpgradeResult { Draft = draft };
+        return new DraftUpgradeResult { Draft = ProtectConversation(draft) };
     }
 
     public async Task<EntryRecord?> GetLatestUserEntryAsync(Guid formId, CancellationToken cancellationToken = default)
@@ -1202,10 +1279,11 @@ public sealed class FormsApplicationService(
             FormId = formId
         }, cancellationToken);
 
-        return entries
+        var latest = entries
             .Where(e => string.Equals(e.SubmittedByEmail, user.Email, StringComparison.OrdinalIgnoreCase))
             .OrderByDescending(e => e.SubmittedUtc)
             .FirstOrDefault();
+        return latest is null ? null : ProtectConversation(latest);
     }
 
     public async Task<EntryRecord> ReviseEntryAsync(Guid entryId, Dictionary<string, string?> answers, CancellationToken cancellationToken = default)
@@ -1233,6 +1311,8 @@ public sealed class FormsApplicationService(
         else StripReservedMetadata(answers);
 
         ValidateDurationAnswers(definition, answers);
+
+        ValidateSelectAnswers(definition, answers);
         entry.Answers = new Dictionary<string, string?>(answers, StringComparer.OrdinalIgnoreCase);
         entry.SearchIndex = SearchIndexBuilder.Build(definition, entry.Answers);
 
@@ -1262,7 +1342,7 @@ public sealed class FormsApplicationService(
 
         await repository.SaveEntryAsync(entry, cancellationToken);
         metadataCache.InvalidateForms();
-        return entry;
+        return ProtectConversation(entry);
     }
 
     public async Task<EntryRecord> ApproveStepAsync(Guid entryId, Guid stepId, string signature, CancellationToken cancellationToken = default)
@@ -1313,11 +1393,11 @@ public sealed class FormsApplicationService(
             else
                 logger.LogError("Finalized entry {EntryId} has no matching form version {FormVersionId}; finalization notifications were not sent.", entry.Id, entry.FormVersionId);
         }
-        await webhookDispatcher.DispatchAsync(form, WebhookTriggerEvent.StepApproved, entry, cancellationToken);
+        await webhookDispatcher.DispatchAsync(form, WebhookTriggerEvent.StepApproved, ProtectConversation(entry), cancellationToken);
 
         if (entry.Status == EntryStatus.Approved)
         {
-            await webhookDispatcher.DispatchAsync(form, WebhookTriggerEvent.EntryApproved, entry, cancellationToken);
+            await webhookDispatcher.DispatchAsync(form, WebhookTriggerEvent.EntryApproved, ProtectConversation(entry), cancellationToken);
             await emailNotifier.NotifyEntryApprovedAsync(form, entry, cancellationToken);
         }
         else if (entry.Status == EntryStatus.Draft)
@@ -1326,7 +1406,7 @@ public sealed class FormsApplicationService(
             catch (Exception ex) { logger.LogError(ex, "Approved draft {EntryId} could not be returned to its submitter by email.", entry.Id); }
         }
 
-        return entry;
+        return ProtectConversation(entry);
     }
 
     public async Task<EntryRecord> RejectStepAsync(Guid entryId, Guid stepId, string reason, CancellationToken cancellationToken = default)
@@ -1334,9 +1414,9 @@ public sealed class FormsApplicationService(
         var entry = await repository.GetEntryAsync(entryId, cancellationToken)
                     ?? throw new InvalidOperationException("Entry not found.");
 
-        if (string.IsNullOrWhiteSpace(reason))
+        if (string.IsNullOrWhiteSpace(reason) || reason.Trim().Length > 2000)
         {
-            throw new InvalidOperationException("Rejection reason is required.");
+            throw new InvalidOperationException("Rejection reason must contain between 1 and 2000 characters.");
         }
 
         var guard = await ApprovalStepGuard.ValidateAsync(entry, stepId, repository, currentUserContext, permissionEvaluator, cancellationToken);
@@ -1367,15 +1447,16 @@ public sealed class FormsApplicationService(
         else
             await repository.SaveEntryAsync(entry, cancellationToken);
         metadataCache.InvalidateForms();
-        await webhookDispatcher.DispatchAsync(form, WebhookTriggerEvent.StepRejected, entry, cancellationToken);
-        await webhookDispatcher.DispatchAsync(form, WebhookTriggerEvent.EntryRejected, entry, cancellationToken);
+        await webhookDispatcher.DispatchAsync(form, WebhookTriggerEvent.StepRejected, ProtectConversation(entry), cancellationToken);
+        await webhookDispatcher.DispatchAsync(form, WebhookTriggerEvent.EntryRejected, ProtectConversation(entry), cancellationToken);
         await emailNotifier.NotifyEntryRejectedAsync(form, entry, step, cancellationToken);
-        return entry;
+        return ProtectConversation(entry);
     }
 
     public async Task<EntryRecord> RejectDraftApprovalAsync(Guid entryId, Guid stepId, RejectDraftApprovalRequest request, CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(request.Reason)) throw new InvalidOperationException("Rejection reason is required.");
+        if (string.IsNullOrWhiteSpace(request.Reason) || request.Reason.Trim().Length > 2000)
+            throw new InvalidOperationException("Rejection reason must contain between 1 and 2000 characters.");
         var entry = await repository.GetEntryAsync(entryId, cancellationToken) ?? throw new InvalidOperationException("Entry not found.");
         var guard = await ApprovalStepGuard.ValidateAsync(entry, stepId, repository, currentUserContext, permissionEvaluator, cancellationToken);
         var step = guard.Step;
@@ -1428,6 +1509,8 @@ public sealed class FormsApplicationService(
             }
         }
         InvalidateDraftApprovals(entry);
+        if (steps.Count > 0 && IsConversationEnabled(definition, request.TargetStageId))
+            AddConversationMessage(entry, request.TargetStageId, user, request.Reason);
         entry.SubmittedByEmail = recipientEmail;
         entry.SubmittedBy = string.IsNullOrWhiteSpace(request.RecipientDisplayName) ? recipientEmail : request.RecipientDisplayName.Trim();
         entry.SubmittedUtc = DateTimeOffset.UtcNow;
@@ -1444,7 +1527,7 @@ public sealed class FormsApplicationService(
         metadataCache.InvalidateForms();
         try { await emailNotifier.NotifyDraftHandedOffWithResultAsync(form, entry, recipientEmail, cancellationToken); }
         catch (Exception ex) { logger.LogError(ex, "Rejected draft {EntryId} was returned but its notification could not be delivered.", entry.Id); }
-        return entry;
+        return ProtectConversation(entry);
     }
 
     public async Task<EntryRecord> ResubmitEntryAsync(Guid entryId, ResubmitEntryRequest request, CancellationToken cancellationToken = default)
@@ -1479,10 +1562,12 @@ public sealed class FormsApplicationService(
 
         ApplyFormulaFields(definition, request.Answers);
         ValidateDurationAnswers(definition, request.Answers);
+        ValidateSelectAnswers(definition, request.Answers);
         entry.Answers = new Dictionary<string, string?>(request.Answers, StringComparer.OrdinalIgnoreCase);
         entry.SearchIndex = SearchIndexBuilder.Build(definition, entry.Answers);
 
-        var approvalSteps = BuildApprovalSteps(new SubmitEntryRequest { Approvers = request.Approvers }, definition, entry.Answers);
+        var participant = new UserProfile { IsAuthenticated = !string.IsNullOrWhiteSpace(entry.SubmittedByEmail), Email = entry.SubmittedByEmail, DisplayName = entry.SubmittedBy };
+        var approvalSteps = await BuildApprovalStepsAsync(new SubmitEntryRequest { Approvers = request.Approvers }, definition, entry.Answers, participant, cancellationToken);
         var preSubmissionSteps = approvalSteps.Where(step => step.IsPreSubmission).ToList();
         entry.ApprovalSteps = preSubmissionSteps.Count > 0
             ? preSubmissionSteps
@@ -1507,14 +1592,14 @@ public sealed class FormsApplicationService(
         metadataCache.InvalidateForms();
         if (entry.Status == EntryStatus.Submitted)
             await NotifyEntryFinalizedAsync(form, definition, entry, cancellationToken);
-        await webhookDispatcher.DispatchAsync(form, WebhookTriggerEvent.EntryResubmitted, entry, cancellationToken);
+        await webhookDispatcher.DispatchAsync(form, WebhookTriggerEvent.EntryResubmitted, ProtectConversation(entry), cancellationToken);
 
         if (entry.ApprovalSteps.Count > 0)
         {
             await NotifyPendingApproverAssignmentsAsync(form, entry, cancellationToken);
         }
 
-        return entry;
+        return ProtectConversation(entry);
     }
 
     public async Task<int> SendApprovalRemindersAsync(Guid formId, CancellationToken cancellationToken = default)
@@ -1588,11 +1673,11 @@ public sealed class FormsApplicationService(
         return await webhookDispatcher.SendTestDeliveryAsync(form, webhook, cancellationToken);
     }
 
-    public Task<IReadOnlyList<EntryRecord>> SearchEntriesAsync(Guid? formId, string? search, CancellationToken cancellationToken = default) =>
-        repository.GetEntriesAsync(formId, search, cancellationToken);
+    public async Task<IReadOnlyList<EntryRecord>> SearchEntriesAsync(Guid? formId, string? search, CancellationToken cancellationToken = default) =>
+        (await repository.GetEntriesAsync(formId, search, cancellationToken)).Select(entry => ProtectConversation(entry)).ToList();
 
-    public Task<IReadOnlyList<EntryRecord>> QueryEntriesAsync(EntryQueryOptions options, CancellationToken cancellationToken = default) =>
-        repository.QueryEntriesAsync(NormalizeQueryOptions(options), cancellationToken);
+    public async Task<IReadOnlyList<EntryRecord>> QueryEntriesAsync(EntryQueryOptions options, CancellationToken cancellationToken = default) =>
+        (await repository.QueryEntriesAsync(NormalizeQueryOptions(options), cancellationToken)).Select(entry => ProtectConversation(entry)).ToList();
 
     public async Task<EntryDetailViewModel?> GetEntryDetailAsync(Guid entryId, CancellationToken cancellationToken = default)
     {
@@ -1639,9 +1724,10 @@ public sealed class FormsApplicationService(
         return new EntryDetailViewModel
         {
             Form = form,
-            Entry = entry,
+            Entry = ProtectConversation(entry, CanReviewConversation(form, user)),
             Definition = definition,
             CanView = permissionEvaluator.CanViewEntry(form, entry, user),
+            CanReviewConversation = CanReviewConversation(form, user),
             HistoricalRenderWarning = warning
         };
     }
@@ -1745,7 +1831,7 @@ public sealed class FormsApplicationService(
         byte[] bytes;
         try
         {
-            bytes = await pdfExporter.ExportEntryAsync(form, entry, cancellationToken);
+            bytes = await pdfExporter.ExportEntryAsync(form, ProtectConversation(entry, CanReviewConversation(form, user)), cancellationToken);
             telemetry.TrackPdfExport("forms-service", bytes.LongLength, success: true);
         }
         catch
@@ -2319,7 +2405,7 @@ public sealed class FormsApplicationService(
                     throw new InvalidOperationException($"Field '{field.Label}' custom prefill provider key is required.");
                 }
 
-                if (field.Kind is FormFieldKind.Select or FormFieldKind.Radio)
+                if ((field.Kind is FormFieldKind.Select or FormFieldKind.Radio) && !SelectAnswer.IsEmployeeChoices(field))
                 {
                     if (field.Options.Count == 0)
                     {
@@ -2340,7 +2426,8 @@ public sealed class FormsApplicationService(
                         }
                     }
 
-                    if (!string.IsNullOrWhiteSpace(field.DefaultValue) && !optionValues.Contains(field.DefaultValue))
+                    if (!string.IsNullOrWhiteSpace(field.DefaultValue) && !SelectAnswer.IsEmployeeChoices(field) &&
+                        (field.MultiSelect ? SelectAnswer.Parse(field.DefaultValue).Any(value => !optionValues.Contains(value)) : !optionValues.Contains(field.DefaultValue)))
                     {
                         throw new InvalidOperationException($"Field '{field.Label}' default value must match an option value.");
                     }
@@ -2411,11 +2498,13 @@ public sealed class FormsApplicationService(
             }
         }
 
+        var handoffStages = IsTemplatedFormEnabled(definition) ? GetHandoffSteps(definition) : [];
         foreach (var section in definition.Sections)
         {
+            ValidateVisibilityStageRules(section.VisibilityCondition, section.VisibilityRules, handoffStages);
             foreach (var sectionRef in GetConditionReferences(section.VisibilityCondition, section.VisibilityRules))
             {
-                if (!fieldIds.Contains(sectionRef))
+                if (!fieldIds.Contains(sectionRef) && !string.Equals(sectionRef, VisibilityEvaluationHelper.CurrentHandoffStageFieldId, StringComparison.Ordinal))
                 {
                     throw new InvalidOperationException($"Section '{section.Title}' visibility condition references unknown field '{sectionRef}'.");
                 }
@@ -2423,15 +2512,30 @@ public sealed class FormsApplicationService(
 
             foreach (var field in section.Fields)
             {
+                ValidateVisibilityStageRules(field.VisibilityCondition, field.VisibilityRules, handoffStages);
                 foreach (var fieldRef in GetConditionReferences(field.VisibilityCondition, field.VisibilityRules))
                 {
-                    if (!fieldIds.Contains(fieldRef))
+                    if (!fieldIds.Contains(fieldRef) && !string.Equals(fieldRef, VisibilityEvaluationHelper.CurrentHandoffStageFieldId, StringComparison.Ordinal))
                     {
                         throw new InvalidOperationException($"Field '{field.Label}' visibility condition references unknown field '{fieldRef}'.");
                     }
                 }
             }
         }
+    }
+
+    private static void ValidateVisibilityStageRules(string? legacyCondition, VisibilityConditionDefinition? condition, IReadOnlyList<string> stages)
+    {
+        foreach (var rule in condition?.Rules ?? [])
+        {
+            if (!string.Equals(rule.FieldId, VisibilityEvaluationHelper.CurrentHandoffStageFieldId, StringComparison.Ordinal)) continue;
+            if (rule.Operator is not (VisibilityRuleOperator.Equals or VisibilityRuleOperator.NotEquals) ||
+                !stages.Contains(rule.Value, StringComparer.Ordinal))
+                throw new InvalidOperationException("Current handoff stage conditions must compare against an existing handoff stage using equals or not equals.");
+        }
+        var parts = legacyCondition?.Split('=', 2, StringSplitOptions.TrimEntries);
+        if (parts?.Length == 2 && parts[0] == VisibilityEvaluationHelper.CurrentHandoffStageFieldId && !stages.Contains(parts[1], StringComparer.Ordinal))
+            throw new InvalidOperationException("Current handoff stage conditions must reference an existing handoff stage.");
     }
 
     private static IEnumerable<string> GetConditionReferences(string? condition, VisibilityConditionDefinition? rules) =>
@@ -2460,7 +2564,7 @@ public sealed class FormsApplicationService(
                 ValidateLocalizationMap(field.LocalizedHelpTexts, $"Field '{field.Label}' localized help texts");
                 ValidateLocalizationMap(field.LocalizedValidationHints, $"Field '{field.Label}' localized validation hints");
 
-                foreach (var option in field.Options)
+                foreach (var option in SelectAnswer.IsEmployeeChoices(field) ? [] : field.Options)
                 {
                     ValidateLocalizationMap(option.LocalizedLabels, $"Field '{field.Label}' option '{option.Value}' localized labels");
                 }
@@ -2733,7 +2837,7 @@ public sealed class FormsApplicationService(
         catch (JsonException ex) { throw new InvalidOperationException("Invalid field settings configuration.", ex); }
     }
 
-    private const string HandoffStepIdKey = "__handoff.stepId";
+    private const string HandoffStepIdKey = VisibilityEvaluationHelper.CurrentHandoffStageFieldId;
 
     private static string StageAssignmentEmailKey(string stageId) => HandoffAssignments.EmailKey(stageId);
     private static string StageAssignmentNameKey(string stageId) => HandoffAssignments.NameKey(stageId);
@@ -2834,7 +2938,8 @@ public sealed class FormsApplicationService(
         if (draft.FormVersionId != version.Id) throw new InvalidOperationException("This workflow draft belongs to an earlier published form version and cannot be changed.");
     }
 
-    private string? GetHandoffUpgradeIncompatibility(FormDefinition previous, FormDefinition current, EntryRecord draft, UserProfile user)
+    private string? GetHandoffUpgradeIncompatibility(FormDefinition previous, FormDefinition current, EntryRecord draft, UserProfile user,
+        Dictionary<string, string?> upgradedAnswers, Dictionary<string, string> fieldRenames)
     {
         try
         {
@@ -2842,8 +2947,7 @@ public sealed class FormsApplicationService(
                 return "The handoff workflow is no longer available.";
             var oldSteps = GetHandoffSteps(previous);
             var newSteps = GetHandoffSteps(current);
-            if (!oldSteps.SequenceEqual(newSteps, StringComparer.Ordinal) ||
-                !string.Equals(GetHandoffConditionsFingerprint(previous), GetHandoffConditionsFingerprint(current), StringComparison.Ordinal))
+            if (!oldSteps.SequenceEqual(newSteps, StringComparer.Ordinal))
                 return "The handoff stages or their conditions have changed.";
             if (draft.ApprovalSteps.Any(step => step.Status == ApprovalStepStatus.Approved) &&
                 !string.Equals(GetApprovalConfigurationFingerprint(previous), GetApprovalConfigurationFingerprint(current), StringComparison.Ordinal))
@@ -2858,28 +2962,68 @@ public sealed class FormsApplicationService(
                 oldFields.Select(f => f.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count() != oldFields.Count ||
                 newFields.Select(f => f.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count() != newFields.Count)
                 return "The form contains invalid or duplicate field identifiers.";
-            var byId = newFields.ToDictionary(f => f.Id, StringComparer.OrdinalIgnoreCase);
-            foreach (var oldField in oldFields)
+            var conversionError = PrepareHandoffUpgradeAnswers(draft, oldFields, newFields, upgradedAnswers, fieldRenames);
+            if (conversionError is not null) return conversionError;
+            var oldConditions = ReadHandoffConditions(previous, oldSteps);
+            var newConditions = ReadHandoffConditions(current, newSteps);
+            foreach (var (stage, condition) in oldConditions)
             {
-                if (!byId.TryGetValue(oldField.Id, out var newField) ||
-                    JsonSerializer.Serialize(oldField) != JsonSerializer.Serialize(newField))
-                    return "An existing question has changed or been removed.";
+                var wasActive = conditionEvaluator.IsVisible(condition, draft.Answers);
+                foreach (var rule in condition.Rules)
+                {
+                    var oldField = oldFields.First(f => string.Equals(f.Id, rule.FieldId, StringComparison.OrdinalIgnoreCase));
+                    if (fieldRenames.TryGetValue(rule.FieldId, out var renamed)) rule.FieldId = renamed;
+                    var newField = newFields.FirstOrDefault(f => string.Equals(f.Id, rule.FieldId, StringComparison.OrdinalIgnoreCase));
+                    if (newField is not null && rule.Value is not null &&
+                        (rule.Operator is VisibilityRuleOperator.Equals or VisibilityRuleOperator.NotEquals) &&
+                        (oldField.Kind is FormFieldKind.Select or FormFieldKind.Radio) && !oldField.MultiSelect &&
+                        (newField.Kind is FormFieldKind.Select or FormFieldKind.Radio) && !newField.MultiSelect &&
+                        oldField.Options.Any(o => string.Equals(o.Value, rule.Value, StringComparison.Ordinal)) &&
+                        TryConvertUpgradeAnswer(oldField, newField, rule.Value, draft.FormId.ToString("N")[^6..] + "-", out var convertedRule))
+                        rule.Value = convertedRule;
+                }
+                if (!newConditions.TryGetValue(stage, out var newCondition) ||
+                    JsonSerializer.Serialize(condition) != JsonSerializer.Serialize(newCondition) ||
+                    wasActive != conditionEvaluator.IsVisible(newCondition, upgradedAnswers))
+                    return "The handoff stages or their conditions have changed.";
             }
-            if (draft.Files.Any(file => !byId.ContainsKey(file.FieldId)))
-                return "An attachment no longer has a matching question.";
+            if (oldConditions.Count != newConditions.Count) return "The handoff stages or their conditions have changed.";
+            var beforeFormulas = new Dictionary<string, string?>(upgradedAnswers, StringComparer.OrdinalIgnoreCase);
+            ApplyFormulaFields(current, upgradedAnswers);
+            foreach (var field in newFields.Where(IsFormulaField))
+                if (beforeFormulas.TryGetValue(field.Id, out var oldValue) && !string.IsNullOrWhiteSpace(oldValue) &&
+                    !string.Equals(oldValue, upgradedAnswers.GetValueOrDefault(field.Id), StringComparison.Ordinal))
+                    return $"The calculated question '{field.Label}' would overwrite an existing answer.";
+            foreach (var (stage, condition) in ReadHandoffConditions(previous, oldSteps))
+                if (conditionEvaluator.IsVisible(condition, draft.Answers) != conditionEvaluator.IsVisible(newConditions[stage], upgradedAnswers))
+                    return "The updated answers would change handoff routing.";
+            if (draft.ApprovalSteps.Any(step => step.Status == ApprovalStepStatus.Approved) &&
+                (!AnswerSetsEqual(draft.Answers, upgradedAnswers) || !ApprovedUpgradeFieldsMatch(previous, current)))
+                return "The draft has an approval and its questions or answers would change during upgrade.";
 
+            var existingFieldIds = oldFields.Select(f => fieldRenames.GetValueOrDefault(f.Id, f.Id)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            bool ExistingField(FormFieldDefinition field) => existingFieldIds.Contains(field.Id);
             if (oldSteps.Count > 0)
             {
-                var hasConditionalStages = ReadHandoffConditions(previous, oldSteps).Count > 0;
+                var previousConditions = ReadHandoffConditions(previous, oldSteps);
                 foreach (var completedStep in oldSteps.Take(oldSteps.IndexOf(actor)))
                 {
-                    if (!hasConditionalStages || draft.Answers.ContainsKey(StageAssignmentEmailKey(completedStep)))
-                        EnsureRequiredHandoffFields(current, newSteps, completedStep, draft.Answers);
+                    if (HandoffAssignments.Find(draft.Answers, completedStep, oldSteps[0]) is not null ||
+                        !previousConditions.TryGetValue(completedStep, out var condition) ||
+                        conditionEvaluator.IsVisible(condition, draft.Answers))
+                    {
+                        EnsureRequiredHandoffFields(current, newSteps, completedStep, upgradedAnswers, ExistingField);
+                        ValidateDurationAnswers(current, upgradedAnswers, completedStep, newSteps, ExistingField);
+                        ValidateSelectAnswers(current, upgradedAnswers, completedStep, newSteps, ExistingField);
+                    }
                 }
             }
             else if (actor == "Recipient")
             {
-                EnsureRequiredHandoffFields(current, newSteps, "Initiator", draft.Answers);
+                // Legacy two-party workflows have no return-to-initiator operation.
+                EnsureRequiredHandoffFields(current, newSteps, "Initiator", upgradedAnswers);
+                ValidateDurationAnswers(current, upgradedAnswers, "Initiator", newSteps);
+                ValidateSelectAnswers(current, upgradedAnswers, "Initiator", newSteps);
             }
             return null;
         }
@@ -2906,13 +3050,14 @@ public sealed class FormsApplicationService(
                 configuredAssignments.ValueKind == JsonValueKind.Object)
                 assignments = configuredAssignments.GetRawText();
         }
-        return $"{approvers}\n{conditions}\n{assignments}";
+        return $"{approvers}\n{conditions}\n{assignments}\n{JsonSerializer.Serialize(definition.ApprovalWorkflow)}";
     }
 
     private Dictionary<string, string?> PrepareWorkflowRevision(FormDefinition definition, EntryRecord entry, UserProfile user, IReadOnlyDictionary<string, string?> incoming)
     {
         if (!IsTemplatedFormEnabled(definition)) throw new InvalidOperationException("The submission's handoff workflow is no longer available.");
         var steps = GetHandoffSteps(definition);
+        EnforceRetainedWorkflowData(definition, entry, incoming);
         var answers = MergeAnswers(entry.Answers, incoming);
         RestoreReservedMetadata(entry.Answers, answers);
         ApplyFormulaFields(definition, answers);
@@ -2943,6 +3088,9 @@ public sealed class FormsApplicationService(
                     string.IsNullOrWhiteSpace(id.GetString()) || string.IsNullOrWhiteSpace(name.GetString()) ||
                     id.GetString() != id.GetString()!.Trim() || ids.Contains(id.GetString()!, StringComparer.OrdinalIgnoreCase))
                     throw new InvalidOperationException("Invalid handoff steps configuration.");
+                var conversationProperties = step.EnumerateObject().Where(property => string.Equals(property.Name, "conversationEnabled", StringComparison.OrdinalIgnoreCase)).ToList();
+                if (conversationProperties.Count > 1 || (conversationProperties.Count == 1 && conversationProperties[0].Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False)))
+                    throw new InvalidOperationException("Invalid stage conversation setting.");
                 var typeProperties = step.EnumerateObject().Where(property => string.Equals(property.Name, "type", StringComparison.OrdinalIgnoreCase)).ToList();
                 if (typeProperties.Count > 1) throw new InvalidOperationException("Invalid workflow stage type.");
                 if (typeProperties.Count == 1)
@@ -2986,12 +3134,6 @@ public sealed class FormsApplicationService(
         return result;
     }
 
-    private static string GetHandoffConditionsFingerprint(FormDefinition definition)
-    {
-        var steps = GetHandoffSteps(definition);
-        return JsonSerializer.Serialize(ReadHandoffConditions(definition, steps));
-    }
-
     private string? GetNextActiveHandoffStep(FormDefinition definition, IReadOnlyList<string> steps, string currentStep, IReadOnlyDictionary<string, string?> answers)
     {
         var conditions = ReadHandoffConditions(definition, steps);
@@ -3006,16 +3148,16 @@ public sealed class FormsApplicationService(
     private void EnsurePriorActiveHandoffStages(FormDefinition definition, IReadOnlyList<string> steps, string currentStep, IReadOnlyDictionary<string, string?> answers)
     {
         var conditions = ReadHandoffConditions(definition, steps);
-        if (conditions.Count == 0) return;
         var currentIndex = steps.ToList().IndexOf(currentStep);
         if (currentIndex < 0) throw new InvalidOperationException("The draft has an invalid handoff stage.");
         foreach (var stage in steps.Take(currentIndex))
         {
-            if (!conditions.TryGetValue(stage, out var condition) || !conditionEvaluator.IsVisible(condition, answers)) continue;
-            if (HandoffAssignments.Find(answers, stage, steps[0]) is null)
+            if (conditions.TryGetValue(stage, out var condition) && !conditionEvaluator.IsVisible(condition, answers)) continue;
+            if (condition is not null && HandoffAssignments.Find(answers, stage, steps[0]) is null)
                 throw new InvalidOperationException($"An earlier handoff stage '{stage}' now applies. Return the draft to that stage before continuing.");
             EnsureRequiredHandoffFields(definition, steps, stage, answers);
             ValidateDurationAnswers(definition, answers, stage, steps);
+            ValidateSelectAnswers(definition, answers, stage, steps);
         }
     }
 
@@ -3066,14 +3208,34 @@ public sealed class FormsApplicationService(
         return "Initiator";
     }
 
-    private void ValidateDurationAnswers(FormDefinition definition, IReadOnlyDictionary<string, string?> answers,
-        string? actorRole = null, IReadOnlyList<string>? steps = null)
+    private void ValidateSelectAnswers(FormDefinition definition, IReadOnlyDictionary<string, string?> answers,
+        string? actorRole = null, IReadOnlyList<string>? steps = null, Func<FormFieldDefinition, bool>? include = null)
     {
-        foreach (var section in definition.Sections.Where(section => VisibilityEvaluationHelper.IsSectionVisible(conditionEvaluator, section, answers)))
+        var visibilityAnswers = actorRole is not null && steps?.Count > 0
+            ? VisibilityEvaluationHelper.WithHandoffStage(answers, actorRole) : answers;
+        foreach (var section in definition.Sections.Where(section => VisibilityEvaluationHelper.IsSectionVisible(conditionEvaluator, section, visibilityAnswers)))
+        foreach (var field in section.Fields.Where(field => field.Kind == FormFieldKind.Select && field.MultiSelect && field.Required && !field.ReadOnly
+            && (include is null || include(field))
+            && (actorRole is null || CanEditFieldForRole(GetFieldEditableBy(field), actorRole, steps ?? []))
+            && VisibilityEvaluationHelper.IsFieldVisible(conditionEvaluator, field, visibilityAnswers)))
+        {
+            answers.TryGetValue(field.Id, out var value);
+            if (SelectAnswer.Parse(value).Count == 0)
+                throw new InvalidOperationException($"Required field '{field.Label}' must be completed.");
+        }
+    }
+
+    private void ValidateDurationAnswers(FormDefinition definition, IReadOnlyDictionary<string, string?> answers,
+        string? actorRole = null, IReadOnlyList<string>? steps = null, Func<FormFieldDefinition, bool>? include = null)
+    {
+        var visibilityAnswers = actorRole is not null && steps?.Count > 0
+            ? VisibilityEvaluationHelper.WithHandoffStage(answers, actorRole) : answers;
+        foreach (var section in definition.Sections.Where(section => VisibilityEvaluationHelper.IsSectionVisible(conditionEvaluator, section, visibilityAnswers)))
         {
             foreach (var field in section.Fields.Where(field => field.Kind == FormFieldKind.Duration
+                && (include is null || include(field))
                 && (actorRole is null || CanEditFieldForRole(GetFieldEditableBy(field), actorRole, steps ?? []))
-                && VisibilityEvaluationHelper.IsFieldVisible(conditionEvaluator, field, answers)))
+                && VisibilityEvaluationHelper.IsFieldVisible(conditionEvaluator, field, visibilityAnswers)))
             {
                 answers.TryGetValue(field.Id, out var value);
                 if (string.IsNullOrWhiteSpace(value) && (!field.Required || field.ReadOnly)) continue;
@@ -3083,20 +3245,23 @@ public sealed class FormsApplicationService(
         }
     }
 
-    private void EnsureRequiredHandoffFields(FormDefinition definition, IReadOnlyList<string> steps, string actor, IReadOnlyDictionary<string, string?> answers)
+    private void EnsureRequiredHandoffFields(FormDefinition definition, IReadOnlyList<string> steps, string actor, IReadOnlyDictionary<string, string?> answers,
+        Func<FormFieldDefinition, bool>? include = null)
     {
+        var visibilityAnswers = steps.Count > 0 ? VisibilityEvaluationHelper.WithHandoffStage(answers, actor) : answers;
         foreach (var section in definition.Sections)
         {
-            if (!VisibilityEvaluationHelper.IsSectionVisible(conditionEvaluator, section, answers)) continue;
+            if (!VisibilityEvaluationHelper.IsSectionVisible(conditionEvaluator, section, visibilityAnswers)) continue;
             foreach (var field in section.Fields)
             {
                 var informationField = field.Kind == FormFieldKind.Custom &&
                     (string.IsNullOrWhiteSpace(field.CustomKind) || string.Equals(field.CustomKind.Trim(), "information", StringComparison.OrdinalIgnoreCase));
-                if (!field.Required || field.ReadOnly || field.Kind == FormFieldKind.Checkbox || informationField ||
+                if ((include is not null && !include(field)) || !field.Required || field.ReadOnly || field.Kind == FormFieldKind.Checkbox || informationField ||
                     !CanEditFieldForRole(GetFieldEditableBy(field), actor, steps) ||
-                    !VisibilityEvaluationHelper.IsFieldVisible(conditionEvaluator, field, answers)) continue;
+                    !VisibilityEvaluationHelper.IsFieldVisible(conditionEvaluator, field, visibilityAnswers)) continue;
                 if (!answers.TryGetValue(field.Id, out var value) || string.IsNullOrWhiteSpace(value)
-                    || (field.Kind == FormFieldKind.Duration && (!DateRangeValue.TryParse(value, out var range) || !range.IsComplete)))
+                    || (field.Kind == FormFieldKind.Duration && (!DateRangeValue.TryParse(value, out var range) || !range.IsComplete))
+                    || (field.Kind == FormFieldKind.Select && field.MultiSelect && SelectAnswer.Parse(value).Count == 0))
                     throw new InvalidOperationException($"Required field '{field.Label}' must be completed before advancing the handoff.");
             }
         }
@@ -3172,18 +3337,20 @@ public sealed class FormsApplicationService(
             }
 
             // Per-option points (Radio, Select, Checkbox)
-            foreach (var option in field.Options)
+            var selected = field.Kind == FormFieldKind.Select
+                ? (field.MultiSelect ? SelectAnswer.Parse(answer) : [answer])
+                : answer.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            foreach (var option in SelectAnswer.IsEmployeeChoices(field) ? [] : field.Options)
             {
                 if (option.Points.HasValue &&
-                    answer.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
-                          .Any(v => string.Equals(v, option.Value, StringComparison.OrdinalIgnoreCase)))
+                    selected.Any(v => string.Equals(v, option.Value, StringComparison.OrdinalIgnoreCase)))
                 {
                     total += option.Points.Value * field.ScoreWeight;
                 }
             }
 
             // Field-level correct answer
-            if (!string.IsNullOrWhiteSpace(field.CorrectAnswer) && field.Options.Count == 0)
+            if (!SelectAnswer.IsEmployeeChoices(field) && !string.IsNullOrWhiteSpace(field.CorrectAnswer) && field.Options.Count == 0)
             {
                 if (string.Equals(answer, field.CorrectAnswer, StringComparison.OrdinalIgnoreCase))
                 {
@@ -3240,10 +3407,10 @@ public sealed class FormsApplicationService(
         }
     }
 
-    private List<ApproverInput> ResolveConfiguredApprovers(FormDefinition definition, IReadOnlyDictionary<string, string?> answers, IReadOnlyList<ApproverInput> requested, bool allowUnassignedStage)
+    private async Task<List<ApproverInput?>> ResolveConfiguredApproversAsync(FormDefinition definition, IReadOnlyDictionary<string, string?> answers, IReadOnlyList<ApproverInput> requested, UserProfile participant, CancellationToken cancellationToken, bool allowUnassignedStage)
     {
         if (!definition.Metadata.TryGetValue("approvers", out var configuredJson) || string.IsNullOrWhiteSpace(configuredJson))
-            return requested.Where(approver => !string.IsNullOrWhiteSpace(approver.Email)).ToList();
+            return requested.Where(approver => !string.IsNullOrWhiteSpace(approver.Email)).Cast<ApproverInput?>().ToList();
 
         var requestedById = requested.GroupBy(approver => approver.Id, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(group => group.Key, group => group.Last(), StringComparer.OrdinalIgnoreCase);
@@ -3252,7 +3419,7 @@ public sealed class FormsApplicationService(
             throw new InvalidOperationException("Invalid approver configuration.");
         var conditions = ReadApproverConditions(definition);
         var assignmentStages = ReadApproverAssignmentStages(definition);
-        var result = new List<ApproverInput>();
+        var result = new List<ApproverInput?>();
         foreach (var item in configuredDocument.RootElement.EnumerateArray())
         {
             if (item.ValueKind != JsonValueKind.Object) throw new InvalidOperationException("Invalid approver configuration.");
@@ -3266,7 +3433,31 @@ public sealed class FormsApplicationService(
             var email = !string.IsNullOrWhiteSpace(configuredEmail)
                 ? configuredEmail
                 : !string.IsNullOrWhiteSpace(ReadJsonString(item, "employeeId")) ? string.Empty : supplied?.Email ?? string.Empty;
-            if (assignmentStages.TryGetValue(id, out var stageId))
+            var assignmentKind = ReadJsonString(item, "assignmentKind") ?? "SelectedEmployee";
+            if (assignmentKind is not ("SelectedEmployee" or "Manager" or "Director"))
+                throw new InvalidOperationException($"Approver '{name}' has an invalid assignment type.");
+            var timing = ReadJsonString(item, "approvalTiming");
+            var isPreSubmission = string.Equals(timing, "BeforeSubmission", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(timing, "Before", StringComparison.OrdinalIgnoreCase);
+            if (assignmentKind is "Manager" or "Director")
+            {
+                if (assignmentStages.ContainsKey(id))
+                    throw new InvalidOperationException($"Approver '{name}' has conflicting assignments.");
+                if (allowUnassignedStage && !isPreSubmission)
+                {
+                    // Keep the workflow index for any later pre-submission approver.
+                    result.Add(null);
+                    continue;
+                }
+                if (managementApproverResolver is null)
+                    throw new InvalidOperationException("Management approval routing is not available on this server.");
+                var resolved = await managementApproverResolver.ResolveAsync(participant, assignmentKind, cancellationToken);
+                if (string.IsNullOrWhiteSpace(resolved.Email))
+                    throw new InvalidOperationException($"Approver '{name}' could not be resolved to an employee with an email address.");
+                email = resolved.Email;
+                displayName = resolved.Name;
+            }
+            else if (assignmentStages.TryGetValue(id, out var stageId))
             {
                 if (!IsTemplatedFormEnabled(definition) || !GetHandoffSteps(definition).Contains(stageId, StringComparer.Ordinal))
                     throw new InvalidOperationException("An approver references an invalid handoff stage.");
@@ -3278,15 +3469,13 @@ public sealed class FormsApplicationService(
                 displayName = answers.GetValueOrDefault(StageAssignmentNameKey(stageId)) ?? email;
             }
             if (string.IsNullOrWhiteSpace(email)) continue;
-            var timing = ReadJsonString(item, "approvalTiming");
             result.Add(new ApproverInput
             {
                 Id = id,
                 Name = name,
                 DisplayName = displayName,
                 Email = email.Trim(),
-                IsPreSubmission = string.Equals(timing, "BeforeSubmission", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(timing, "Before", StringComparison.OrdinalIgnoreCase),
+                IsPreSubmission = isPreSubmission,
                 RequireSignature = ReadJsonBoolean(item, "requireSignature")
             });
         }
@@ -3341,26 +3530,40 @@ public sealed class FormsApplicationService(
             string.Equals(ReadJsonString(item, "id"), approverId, StringComparison.OrdinalIgnoreCase) && ReadJsonBoolean(item, "requireSignature"));
     }
 
-    private List<ApprovalStepRecord> BuildApprovalSteps(
+    private async Task<List<ApprovalStepRecord>> BuildApprovalStepsAsync(
         SubmitEntryRequest request,
         FormDefinition definition,
         IReadOnlyDictionary<string, string?> answers,
+        UserProfile participant,
+        CancellationToken cancellationToken,
         bool allowUnassignedStage = false)
     {
         // If the form definition has a workflow, resolve calculated expressions first
         var workflowSteps = definition.ApprovalWorkflow?.Steps ?? [];
-        var approvers = ResolveConfiguredApprovers(definition, answers, request.Approvers, allowUnassignedStage);
+        var approvers = await ResolveConfiguredApproversAsync(definition, answers, request.Approvers, participant, cancellationToken, allowUnassignedStage);
         var assignmentStages = ReadApproverAssignmentStages(definition);
+        var managementAssignments = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (definition.Metadata.TryGetValue("approvers", out var configuredJson) && !string.IsNullOrWhiteSpace(configuredJson))
+        {
+            using var configured = JsonDocument.Parse(configuredJson);
+            foreach (var item in configured.RootElement.EnumerateArray())
+                if (ReadJsonString(item, "assignmentKind") is "Manager" or "Director")
+                    managementAssignments.Add(ReadJsonString(item, "id")!);
+        }
 
         var steps = approvers
-            .Select((approver, index) =>
+            .Select((approver, index) => (approver, index))
+            .Where(item => item.approver is not null)
+            .Select(item =>
             {
+                var approver = item.approver!;
+                var index = item.index;
                 var workflowStep = index < workflowSteps.Count ? workflowSteps[index] : null;
 
                 // Calculated routing: expression overrides the static approver from the request
                 var resolvedEmail = approver.Email;
                 var resolvedName = !string.IsNullOrEmpty(approver.DisplayName) ? approver.DisplayName : approver.Name;
-                if (workflowStep is not null && !assignmentStages.ContainsKey(approver.Id))
+                if (workflowStep is not null && !assignmentStages.ContainsKey(approver.Id) && !managementAssignments.Contains(approver.Id))
                 {
                     if (!string.IsNullOrWhiteSpace(workflowStep.ApproverEmailExpression))
                     {
@@ -3383,10 +3586,10 @@ public sealed class FormsApplicationService(
                     Instructions = workflowStep?.Instructions ?? string.Empty,
                     IsPreSubmission = approver.IsPreSubmission,
                     RequireSignature = approver.RequireSignature,
-                    AcceptorMode = request.StepAcceptors.ContainsKey(index)
+                    AcceptorMode = !managementAssignments.Contains(approver.Id) && request.StepAcceptors.ContainsKey(index)
                         ? ApprovalStepAcceptorMode.AnyOf
                         : ApprovalStepAcceptorMode.Single,
-                    Acceptors = request.StepAcceptors.TryGetValue(index, out var acceptors)
+                    Acceptors = !managementAssignments.Contains(approver.Id) && request.StepAcceptors.TryGetValue(index, out var acceptors)
                         ? acceptors.Select(a => new ApprovalAcceptor { Id = a.Id, Name = a.Name, Email = a.Email }).ToList()
                         : []
                 };

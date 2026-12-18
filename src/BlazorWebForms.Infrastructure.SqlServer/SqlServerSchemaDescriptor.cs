@@ -72,6 +72,17 @@ public sealed class SqlServerSchemaDescriptor(BlazorWebFormsSqlServerOptions opt
             CONSTRAINT [FK_WorkflowEvents_Entries_EntryId] FOREIGN KEY ([EntryId]) REFERENCES [{options.SchemaName}].[Entries]([Id]) ON DELETE CASCADE
         );
 
+        CREATE TABLE [{options.SchemaName}].[WorkflowConversationMessages] (
+            [Id] UNIQUEIDENTIFIER NOT NULL PRIMARY KEY,
+            [EntryId] UNIQUEIDENTIFIER NOT NULL,
+            [StageId] NVARCHAR(MAX) NOT NULL,
+            [AuthorEmail] NVARCHAR(MAX) NOT NULL,
+            [AuthorName] NVARCHAR(MAX) NOT NULL,
+            [Body] NVARCHAR(MAX) NOT NULL,
+            [CreatedUtc] DATETIMEOFFSET NOT NULL,
+            CONSTRAINT [FK_WorkflowConversationMessages_Entries_EntryId] FOREIGN KEY ([EntryId]) REFERENCES [{options.SchemaName}].[Entries]([Id]) ON DELETE CASCADE
+        );
+
         CREATE TABLE [{options.SchemaName}].[EntryRevisions] (
             [Id] UNIQUEIDENTIFIER NOT NULL PRIMARY KEY,
             [EntryId] UNIQUEIDENTIFIER NOT NULL,
@@ -215,6 +226,7 @@ public sealed class SqlServerSchemaDescriptor(BlazorWebFormsSqlServerOptions opt
         CREATE INDEX [IX_Entries_Status] ON [{options.SchemaName}].[Entries] ([Status]);
         CREATE INDEX [IX_Entries_SubmittedUtc] ON [{options.SchemaName}].[Entries] ([SubmittedUtc]);
         CREATE INDEX [IX_WorkflowEvents_EntryId] ON [{options.SchemaName}].[WorkflowEvents] ([EntryId]);
+        CREATE INDEX [IX_WorkflowConversationMessages_EntryId_CreatedUtc] ON [{options.SchemaName}].[WorkflowConversationMessages] ([EntryId], [CreatedUtc]);
 
         CREATE UNIQUE INDEX [IX_EntryRevisions_EntryId_RevisionNumber] ON [{options.SchemaName}].[EntryRevisions] ([EntryId], [RevisionNumber]);
 

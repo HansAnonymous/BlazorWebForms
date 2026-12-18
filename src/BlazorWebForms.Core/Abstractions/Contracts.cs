@@ -66,6 +66,14 @@ public interface ICurrentUserContext
     UserProfile GetCurrentUser();
 }
 
+/// <summary>Resolves a participant's management-chain approver using trusted directory data.</summary>
+public interface IManagementApproverResolver
+{
+    Task<ManagementApprover> ResolveAsync(UserProfile participant, string assignmentKind, CancellationToken cancellationToken = default);
+}
+
+public sealed record ManagementApprover(string Name, string Email);
+
 public interface IEmployeePrefillProvider
 {
     Task<IReadOnlyDictionary<string, string?>> GetEmployeeDataAsync(UserProfile requester, string employeeEmail, CancellationToken cancellationToken = default);
@@ -121,6 +129,13 @@ public interface IPermissionEvaluator
     bool CanManageForm(FormAggregate form, UserProfile user);
     bool CanSubmitForm(FormAggregate form, UserProfile user);
     bool CanViewEntry(FormAggregate form, EntryRecord entry, UserProfile user);
+
+    /// <summary>Allows administrators and form owners, but not managers, to review workflow conversations.</summary>
+    bool CanReviewWorkflowConversation(FormAggregate form, UserProfile user) =>
+        user.IsAuthenticated && (user.Roles.Contains(FormPermissionRole.Admin) || user.Roles.Contains(FormPermissionRole.Owner) ||
+            (user.UserId != Guid.Empty && (form.OwnerUserId == user.UserId ||
+                form.Permissions.Any(permission => permission.UserId == user.UserId && permission.Role == FormPermissionRole.Owner &&
+                    (string.IsNullOrWhiteSpace(permission.ScopeType) || permission.ScopeType.Equals("Form", StringComparison.OrdinalIgnoreCase) || permission.ScopeType.Equals("Global", StringComparison.OrdinalIgnoreCase))))));
 }
 
 public interface IFormsRepository

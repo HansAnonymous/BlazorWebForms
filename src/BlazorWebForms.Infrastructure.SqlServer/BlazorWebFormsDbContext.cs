@@ -18,6 +18,7 @@ public sealed class BlazorWebFormsDbContext : DbContext
     public DbSet<EntryRevisionEntity> EntryRevisions { get; set; } = null!;
     public DbSet<ApprovalStepEntity> ApprovalSteps { get; set; } = null!;
     public DbSet<ApprovalAuditEventEntity> ApprovalAuditEvents { get; set; } = null!;
+    public DbSet<WorkflowConversationMessageEntity> WorkflowConversationMessages { get; set; } = null!;
     public DbSet<FormPermissionEntity> FormPermissions { get; set; } = null!;
     public DbSet<FormNotificationEntity> FormNotifications { get; set; } = null!;
     public DbSet<FormInvitationEntity> FormInvitations { get; set; } = null!;
@@ -88,8 +89,21 @@ public sealed class BlazorWebFormsDbContext : DbContext
             b.HasMany(x => x.Revisions).WithOne(r => r.Entry).HasForeignKey(r => r.EntryId).OnDelete(DeleteBehavior.Cascade);
             b.HasMany(x => x.ApprovalSteps).WithOne(a => a.Entry).HasForeignKey(a => a.EntryId).OnDelete(DeleteBehavior.Cascade);
             b.HasMany(x => x.ApprovalAuditTrail).WithOne(a => a.Entry).HasForeignKey(a => a.EntryId).OnDelete(DeleteBehavior.Cascade);
+            b.HasMany(x => x.ConversationMessages).WithOne(m => m.Entry).HasForeignKey(m => m.EntryId).OnDelete(DeleteBehavior.Cascade);
             b.HasMany(x => x.SearchIndexEntries).WithOne(s => s.Entry).HasForeignKey(s => s.EntryId).OnDelete(DeleteBehavior.Cascade);
             b.HasMany(x => x.Files).WithOne(f => f.Entry).HasForeignKey(f => f.EntryId).OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<WorkflowConversationMessageEntity>(b =>
+        {
+            b.ToTable("WorkflowConversationMessages");
+            b.HasKey(x => x.Id);
+            b.Property(x => x.Id).ValueGeneratedNever();
+            b.Property(x => x.StageId).IsRequired();
+            b.Property(x => x.AuthorEmail).IsRequired();
+            b.Property(x => x.AuthorName).IsRequired();
+            b.Property(x => x.Body).IsRequired();
+            b.HasIndex(x => new { x.EntryId, x.CreatedUtc });
         });
 
         modelBuilder.Entity<EntryRevisionEntity>(b =>

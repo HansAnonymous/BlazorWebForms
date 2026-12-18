@@ -21,6 +21,8 @@ public class WorkflowStageDefinition
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ApproverId { get; set; }
     public VisibilityConditionDefinition? Condition { get; set; }
+    /// <summary>Allows the currently assigned participant to access this stage's conversation.</summary>
+    public bool ConversationEnabled { get; set; }
 }
 
 /// <summary>Serializes stage types by name and rejects unknown values.</summary>

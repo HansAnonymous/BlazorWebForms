@@ -107,8 +107,8 @@ internal sealed class SimpleConditionEvaluator : IConditionEvaluator
                 .Any(candidate => candidate.Contains(normalizedExpected, StringComparison.OrdinalIgnoreCase)),
             VisibilityRuleOperator.NotContains => !hasValue || GetContainsCandidates(normalizedActual)
                 .All(candidate => !candidate.Contains(normalizedExpected, StringComparison.OrdinalIgnoreCase)),
-            VisibilityRuleOperator.Empty => !hasValue || string.IsNullOrWhiteSpace(normalizedActual),
-            VisibilityRuleOperator.NotEmpty => hasValue && !string.IsNullOrWhiteSpace(normalizedActual),
+            VisibilityRuleOperator.Empty => !hasValue || IsEmpty(normalizedActual),
+            VisibilityRuleOperator.NotEmpty => hasValue && !IsEmpty(normalizedActual),
             VisibilityRuleOperator.StartsWith => hasValue && normalizedActual.StartsWith(normalizedExpected, StringComparison.OrdinalIgnoreCase),
             VisibilityRuleOperator.EndsWith => hasValue && normalizedActual.EndsWith(normalizedExpected, StringComparison.OrdinalIgnoreCase),
             VisibilityRuleOperator.GreaterThan => decimal.TryParse(normalizedActual, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out var gtActual) &&
@@ -120,6 +120,9 @@ internal sealed class SimpleConditionEvaluator : IConditionEvaluator
             _ => true
         };
     }
+
+    private static bool IsEmpty(string actual) => string.IsNullOrWhiteSpace(actual) ||
+        (TryParseStringArray(actual, out var values) && values.All(string.IsNullOrWhiteSpace));
 
     private static IReadOnlyList<string> GetContainsCandidates(string actual)
     {
@@ -158,7 +161,7 @@ internal sealed class SimpleConditionEvaluator : IConditionEvaluator
                 return false;
             }
 
-            parsed = values;
+            parsed = values.Where(value => value is not null).ToList();
             return true;
         }
         catch (JsonException)
@@ -348,6 +351,8 @@ public static class ResponsePipeHelper
                     HelpText = Pipe(field.HelpText, answers),
                     Required = field.Required,
                     Searchable = field.Searchable,
+                    MultiSelect = field.MultiSelect,
+                    AutoComplete = field.AutoComplete,
                     ReadOnly = field.ReadOnly,
                     RegexPattern = field.RegexPattern,
                     DefaultValue = field.DefaultValue,
