@@ -59,23 +59,27 @@ public sealed partial class FormsApplicationService(
     public async Task<DashboardViewModel> GetDashboardAsync(CancellationToken cancellationToken = default)
     {
         var user = currentUserContext.GetCurrentUser();
-        if (metadataCache.TryGetDashboard(user.UserId, out var cachedDashboard))
-        {
-            return cachedDashboard;
-        }
-
         var forms = await repository.GetFormsAsync(cancellationToken);
+        var capabilities = forms.ToDictionary(form => form.Id, form => new FormAccessCapabilities(
+            permissionEvaluator.CanManageForm(form, user), permissionEvaluator.CanEditForm(form, user),
+            permissionEvaluator.CanViewBuilder(form, user), permissionEvaluator.CanViewSubmissions(form, user)));
+        var visibleForms = forms.Where(form => capabilities[form.Id].CanViewBuilder || capabilities[form.Id].CanViewSubmissions ||
+            (form.Versions.Count > 0 && permissionEvaluator.CanSubmitForm(form, user)));
         var entries = await repository.QueryEntriesAsync(new EntryQueryOptions { Limit = 10 }, cancellationToken);
+        var formsById = forms.ToDictionary(form => form.Id);
 
-        var dashboard = new DashboardViewModel
+        return new DashboardViewModel
         {
-            Forms = forms.OrderBy(f => f.Name).ToList(),
-            RecentEntries = entries.OrderByDescending(e => e.SubmittedUtc).Select(entry => ProtectConversation(entry)).ToList(),
-            CurrentUser = user
+            Forms = visibleForms.OrderBy(form => form.Name).Select(form => capabilities[form.Id].CanManage ? form : new FormAggregate
+            {
+                Id = form.Id, Name = form.Name, Description = form.Description,
+                Publication = { Slug = form.Publication.Slug, AccessMode = form.Publication.AccessMode }
+            }).ToList(),
+            RecentEntries = entries.Where(entry => formsById.TryGetValue(entry.FormId, out var form) && permissionEvaluator.CanViewEntry(form, entry, user))
+                .OrderByDescending(entry => entry.SubmittedUtc).Select(entry => ProtectConversation(entry)).ToList(),
+            CurrentUser = user,
+            Capabilities = visibleForms.ToDictionary(form => form.Id, form => capabilities[form.Id])
         };
-
-        metadataCache.SetDashboard(user.UserId, dashboard);
-        return dashboard;
     }
 
     public async Task<BuilderState> GetBuilderStateAsync(Guid? formId, CancellationToken cancellationToken = default)
@@ -83,25 +87,56 @@ public sealed partial class FormsApplicationService(
         var user = currentUserContext.GetCurrentUser();
         var form = formId.HasValue
             ? await repository.GetFormAsync(formId.Value, cancellationToken, includeArchived: true)
-            : CreateEmptyForm(user);
+            : null;
 
         if (form?.IsArchived == true)
         {
             throw new InvalidOperationException("Archived forms cannot be edited.");
         }
 
-        form ??= CreateEmptyForm(user);
+        if (form is null)
+        {
+            if (formId.HasValue) throw new InvalidOperationException("Form not found.");
+            if (!permissionEvaluator.CanCreateForm(user)) throw new InvalidOperationException("Current user cannot create forms.");
+            form = CreateEmptyForm(user);
+        }
 
-        if (!permissionEvaluator.CanManageForm(form, user))
+        if (!permissionEvaluator.CanViewBuilder(form, user))
         {
             throw new InvalidOperationException("Current user cannot access this form in builder.");
         }
 
+        var canManage = permissionEvaluator.CanManageForm(form, user);
         return new BuilderState
         {
-            Form = form,
-            CanManage = permissionEvaluator.CanManageForm(form, user)
+            Form = canManage ? form : RedactBuilderForm(form),
+            CanManage = canManage,
+            CanEdit = permissionEvaluator.CanEditForm(form, user),
+            CanViewSubmissions = permissionEvaluator.CanViewSubmissions(form, user)
         };
+    }
+
+    private static FormAggregate RedactBuilderForm(FormAggregate form)
+    {
+        var copy = JsonSerializer.Deserialize<FormAggregate>(JsonSerializer.Serialize(form))
+            ?? throw new InvalidOperationException("Unable to prepare the form for viewing.");
+        copy.Permissions.Clear();
+        copy.Webhooks.Clear();
+        copy.Notifications.Clear();
+        copy.Versions.Clear();
+        copy.Publication.AccessPasswordHash = string.Empty;
+        RedactAccessPassword(copy.DraftDefinition);
+        return copy;
+    }
+
+    private static void RedactAccessPassword(FormDefinition definition)
+    {
+        if (!definition.Metadata.TryGetValue(FormSettingsMetadataKey, out var settings) || string.IsNullOrWhiteSpace(settings)) return;
+        var node = System.Text.Json.Nodes.JsonNode.Parse(settings) as System.Text.Json.Nodes.JsonObject
+            ?? throw new InvalidOperationException("Invalid form settings configuration.");
+        foreach (var key in node.Select(property => property.Key).Where(key => key.Equals("accessPassword", StringComparison.OrdinalIgnoreCase) || key.Equals("accessPasswordHash", StringComparison.OrdinalIgnoreCase)).ToList())
+            node.Remove(key);
+        definition.Metadata[FormSettingsMetadataKey] = node.ToJsonString();
     }
 
     public async Task<IReadOnlyList<FormPermissionGrant>> GetManagePermissionsAsync(Guid formId, CancellationToken cancellationToken = default)
@@ -118,7 +153,7 @@ public sealed partial class FormsApplicationService(
         EnsureCreatorOwnerGrant(form, user);
 
         return form.Permissions
-            .Where(p => p.Role is FormPermissionRole.Owner or FormPermissionRole.Manager)
+            .Where(p => p.Role is FormPermissionRole.Owner or FormPermissionRole.Manager or FormPermissionRole.Editor or FormPermissionRole.BuilderViewer or FormPermissionRole.Viewer or FormPermissionRole.SelfViewer)
             .OrderByDescending(p => p.Role == FormPermissionRole.Owner)
             .ThenBy(p => p.DisplayName, StringComparer.OrdinalIgnoreCase)
             .ToList();
@@ -185,9 +220,11 @@ public sealed partial class FormsApplicationService(
             }
         }
 
-        var role = grant.Role == FormPermissionRole.Owner
-            ? FormPermissionRole.Owner
-            : FormPermissionRole.Manager;
+        if (grant.Role is not (FormPermissionRole.Owner or FormPermissionRole.Manager or FormPermissionRole.Editor or FormPermissionRole.BuilderViewer or FormPermissionRole.Viewer or FormPermissionRole.SelfViewer))
+            throw new InvalidOperationException("Invalid form sharing role.");
+        if (normalizedUserId == form.OwnerUserId && (grant.Role != FormPermissionRole.Owner || !normalizedScopeType.Equals("Form", StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException("The form creator must remain an owner of the form.");
+        var role = grant.Role;
 
         var existing = form.Permissions.FirstOrDefault(p => p.UserId == normalizedUserId);
         if (existing is null)
@@ -263,11 +300,29 @@ public sealed partial class FormsApplicationService(
             throw new InvalidOperationException("Archived forms cannot be edited.");
         }
 
-        form ??= CreateEmptyForm(user);
+        if (form is null)
+        {
+            if (!permissionEvaluator.CanCreateForm(user)) throw new InvalidOperationException("Current user cannot create forms.");
+            form = CreateEmptyForm(user);
+        }
+
+        if (!permissionEvaluator.CanEditForm(form, user))
+        {
+            throw new InvalidOperationException("Current user cannot edit this form.");
+        }
 
         if (!permissionEvaluator.CanManageForm(form, user))
         {
-            throw new InvalidOperationException("Current user cannot edit this form.");
+            SanitizeAndValidateBranding(request.Definition.Branding);
+            ValidateLocalizationPayload(request.Definition);
+            request.Definition.Metadata = new Dictionary<string, string>(form.DraftDefinition.Metadata, StringComparer.OrdinalIgnoreCase);
+            form.Name = request.Name;
+            form.Description = request.Description;
+            form.DraftDefinition = request.Definition;
+            form.UpdatedUtc = DateTimeOffset.UtcNow;
+            await repository.SaveFormAsync(form, cancellationToken);
+            metadataCache.InvalidateForms();
+            return RedactBuilderForm(form);
         }
 
         form.Name = request.Name;
@@ -300,6 +355,7 @@ public sealed partial class FormsApplicationService(
         }
         SanitizeAndValidateBranding(request.Definition.Branding);
         ValidateLocalizationPayload(request.Definition);
+        NormalizeMetadataPassword(request.Definition);
         form.DraftDefinition = request.Definition;
         form.UpdatedUtc = DateTimeOffset.UtcNow;
         form.Notifications.Clear();
@@ -345,6 +401,7 @@ public sealed partial class FormsApplicationService(
             throw new InvalidOperationException("Archived forms cannot be published.");
         }
 
+        NormalizeMetadataPassword(form.DraftDefinition);
         ValidateDefinitionForPublish(form.DraftDefinition);
 
         var nextVersion = form.Versions.Count == 0 ? 1 : form.Versions.Max(v => v.VersionNumber) + 1;
@@ -442,12 +499,6 @@ public sealed partial class FormsApplicationService(
 
     public async Task<PublishedFormViewModel?> GetPublishedFormAsync(string slug, CancellationToken cancellationToken = default)
     {
-        if (metadataCache.TryGetPublishedForm(slug, out var cachedViewModel))
-        {
-            await analyticsStore.TrackViewAsync(cachedViewModel.Form.Id, cancellationToken);
-            return cachedViewModel;
-        }
-
         var form = await repository.GetFormBySlugAsync(slug, cancellationToken);
         if (form is null || form.Versions.Count == 0)
         {
@@ -488,19 +539,35 @@ public sealed partial class FormsApplicationService(
             }
         }
 
+        var requiresPassword = ReadSubmissionSettings(definition)?.PasswordProtected == true || !string.IsNullOrEmpty(form.Publication.AccessPasswordHash);
+        var user = currentUserContext.GetCurrentUser();
+        RedactAccessPassword(definition);
         var viewModel = new PublishedFormViewModel
         {
-            Form = form,
-            Version = version,
+            Form = new FormAggregate { Id = form.Id, Name = form.Name, Description = form.Description, Publication = { Slug = form.Publication.Slug, AccessMode = form.Publication.AccessMode } },
+            Version = new FormVersionRecord { Id = version.Id, VersionNumber = version.VersionNumber, CreatedUtc = version.CreatedUtc, DefinitionJson = serializer.Serialize(definition) },
             Definition = definition,
-            CanSubmit = permissionEvaluator.CanSubmitForm(form, currentUserContext.GetCurrentUser()),
+            CanSubmit = permissionEvaluator.CanSubmitForm(form, user),
+            RequiresPassword = requiresPassword,
+            Capabilities = new FormAccessCapabilities(permissionEvaluator.CanManageForm(form, user), permissionEvaluator.CanEditForm(form, user), permissionEvaluator.CanViewBuilder(form, user), permissionEvaluator.CanViewSubmissions(form, user)),
             IsAcceptingSubmissions = blockReason is null,
             AccessBlockReason = blockReason
         };
 
-        metadataCache.SetPublishedForm(slug, viewModel);
         await analyticsStore.TrackViewAsync(form.Id, cancellationToken);
         return viewModel;
+    }
+
+    public async Task<bool> VerifyPublishedFormPasswordAsync(Guid formId, string password, CancellationToken cancellationToken = default)
+    {
+        var form = await repository.GetFormAsync(formId, cancellationToken) ?? throw new InvalidOperationException("Form not found.");
+        if (!permissionEvaluator.CanSubmitForm(form, currentUserContext.GetCurrentUser()))
+            throw new InvalidOperationException("Current user cannot access this form.");
+        var version = form.Versions.OrderByDescending(v => v.VersionNumber).FirstOrDefault()
+            ?? throw new InvalidOperationException("Form has not been published.");
+        var settings = ReadSubmissionSettings(serializer.Deserialize(version.DefinitionJson));
+        return VerifyMetadataPassword(settings, password) &&
+            (string.IsNullOrEmpty(form.Publication.AccessPasswordHash) || (!string.IsNullOrEmpty(password) && VerifyAccessPassword(password, form.Publication.AccessPasswordHash)));
     }
 
     public async Task<Dictionary<string, string?>> ResolvePrefillAnswersAsync(
@@ -666,23 +733,6 @@ public sealed partial class FormsApplicationService(
                     ? form.Publication.ClosedMessage
                     : "This form is closed.");
         }
-        if (form.Publication.MaxSubmissions.HasValue)
-        {
-            var existing = await repository.QueryEntriesAsync(new EntryQueryOptions
-            {
-                FormId = form.Id,
-                Statuses = [EntryStatus.Submitted, EntryStatus.NeedsApproval, EntryStatus.Approved, EntryStatus.Rejected],
-                Limit = form.Publication.MaxSubmissions.Value + 1
-            }, cancellationToken);
-            if (existing.Count >= form.Publication.MaxSubmissions.Value)
-            {
-                throw new InvalidOperationException(
-                    !string.IsNullOrWhiteSpace(form.Publication.CapReachedMessage)
-                        ? form.Publication.CapReachedMessage
-                        : "This form has reached its maximum number of responses.");
-            }
-        }
-
         // ── Password check ───────────────────────────────────────────────────
         if (!string.IsNullOrWhiteSpace(form.Publication.AccessPasswordHash))
         {
@@ -713,11 +763,13 @@ public sealed partial class FormsApplicationService(
 
         var definition = serializer.Deserialize(version.DefinitionJson);
         EnsureAcceptsResponses(definition);
+        var submissionGuard = CreateSubmissionGuard(form, version, definition, request, user);
         var templatedEnabled = IsTemplatedFormEnabled(definition);
 
         EntryRecord? draft = null;
         if (request.DraftEntryId.HasValue)
         {
+            EnsureWorkflowIdentity(user);
             draft = await repository.GetEntryAsync(request.DraftEntryId.Value, cancellationToken);
             if (draft is null || draft.FormId != formId || draft.Status != EntryStatus.Draft ||
                 !string.Equals(draft.SubmittedByEmail, user.Email, StringComparison.OrdinalIgnoreCase))
@@ -735,6 +787,8 @@ public sealed partial class FormsApplicationService(
         }
         RejectReservedFileFields(request.Files);
         var expectedToken = draft?.ConcurrencyToken?.ToArray();
+        if (draft is not null && (expectedToken is null || expectedToken.Length == 0))
+            throw new InvalidOperationException("The draft has no concurrency token. Reload and retry.");
         if (draft is not null) EnforceRetainedWorkflowData(definition, draft, request.Answers, request.Files);
         var normalizedAnswers = draft is not null || templatedEnabled ? MergeAnswers(draft?.Answers, request.Answers) : new Dictionary<string, string?>(request.Answers, StringComparer.OrdinalIgnoreCase);
         if (templatedEnabled)
@@ -844,8 +898,7 @@ public sealed partial class FormsApplicationService(
 
         if (entry.Status == EntryStatus.NeedsApproval && entry.ApprovalSteps.All(step => step.IsPreSubmission))
         {
-            if (draft is not null) await SaveWorkflowDraftAsync(entry, expectedToken, cancellationToken);
-            else await repository.SaveEntryAsync(entry, cancellationToken);
+            await repository.SaveSubmissionIfAllowedAsync(entry, expectedToken, submissionGuard, cancellationToken);
             metadataCache.InvalidateForms();
             await NotifyPendingApproverAssignmentsAsync(form, entry, cancellationToken);
             return new FormSubmissionResult
@@ -858,8 +911,7 @@ public sealed partial class FormsApplicationService(
             };
         }
 
-        if (draft is not null) await SaveWorkflowDraftAsync(entry, expectedToken, cancellationToken);
-        else await repository.SaveEntryAsync(entry, cancellationToken);
+        await repository.SaveSubmissionIfAllowedAsync(entry, expectedToken, submissionGuard, cancellationToken);
         metadataCache.InvalidateForms();
         if (entry.Status == EntryStatus.Submitted)
             await NotifyEntryFinalizedAsync(form, definition, entry, cancellationToken);
@@ -892,6 +944,7 @@ public sealed partial class FormsApplicationService(
         {
             throw new InvalidOperationException("Current user cannot save draft submissions for this form.");
         }
+        EnsureWorkflowIdentity(user);
 
         if (request.StartNew && request.DraftEntryId.HasValue)
             throw new InvalidOperationException("A new draft cannot specify an existing draft ID.");
@@ -1136,7 +1189,7 @@ public sealed partial class FormsApplicationService(
         var form = await repository.GetFormAsync(formId, cancellationToken)
                    ?? throw new InvalidOperationException("Form not found.");
         var user = currentUserContext.GetCurrentUser();
-        if (!permissionEvaluator.CanSubmitForm(form, user))
+        if (!permissionEvaluator.CanSubmitForm(form, user) || !user.IsAuthenticated || string.IsNullOrWhiteSpace(user.Email))
         {
             throw new InvalidOperationException("Current user cannot access draft submissions for this form.");
         }
@@ -1269,7 +1322,7 @@ public sealed partial class FormsApplicationService(
         var form = await repository.GetFormAsync(formId, cancellationToken)
                    ?? throw new InvalidOperationException("Form not found.");
         var user = currentUserContext.GetCurrentUser();
-        if (!permissionEvaluator.CanSubmitForm(form, user))
+        if (!permissionEvaluator.CanSubmitForm(form, user) || !user.IsAuthenticated || string.IsNullOrWhiteSpace(user.Email))
         {
             throw new InvalidOperationException("Current user cannot access submission history for this form.");
         }
@@ -1294,6 +1347,11 @@ public sealed partial class FormsApplicationService(
 
         var form = await repository.GetFormAsync(entry.FormId, cancellationToken)
                    ?? throw new InvalidOperationException("Form not found.");
+
+        var isSubmitter = user.IsAuthenticated && !string.IsNullOrWhiteSpace(user.Email) &&
+            string.Equals(entry.SubmittedByEmail, user.Email, StringComparison.OrdinalIgnoreCase);
+        if (!permissionEvaluator.CanManageForm(form, user) && !(isSubmitter && permissionEvaluator.CanSubmitForm(form, user)))
+            throw new InvalidOperationException("Current user cannot revise this submission.");
 
         var version = form.Versions.FirstOrDefault(v => v.Id == entry.FormVersionId)
                       ?? throw new InvalidOperationException("Form version not found for entry.");
@@ -1673,11 +1731,67 @@ public sealed partial class FormsApplicationService(
         return await webhookDispatcher.SendTestDeliveryAsync(form, webhook, cancellationToken);
     }
 
-    public async Task<IReadOnlyList<EntryRecord>> SearchEntriesAsync(Guid? formId, string? search, CancellationToken cancellationToken = default) =>
-        (await repository.GetEntriesAsync(formId, search, cancellationToken)).Select(entry => ProtectConversation(entry)).ToList();
+    public async Task<IReadOnlyList<string>> GetResponseFieldIdsAsync(Guid formId, CancellationToken cancellationToken = default)
+    {
+        var form = await repository.GetFormAsync(formId, cancellationToken)
+            ?? throw new InvalidOperationException("Form not found.");
+        if (!permissionEvaluator.CanViewSubmissions(form, currentUserContext.GetCurrentUser()))
+            throw new InvalidOperationException("Current user cannot view submissions for this form.");
+        return form.DraftDefinition.EnumerateFields().Select(field => field.Id)
+            .Where(id => !string.IsNullOrWhiteSpace(id)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
 
-    public async Task<IReadOnlyList<EntryRecord>> QueryEntriesAsync(EntryQueryOptions options, CancellationToken cancellationToken = default) =>
-        (await repository.QueryEntriesAsync(NormalizeQueryOptions(options), cancellationToken)).Select(entry => ProtectConversation(entry)).ToList();
+    public async Task<SubmissionEligibilitySnapshot> GetSubmissionEligibilityAsync(Guid formId, CancellationToken cancellationToken = default)
+    {
+        var form = await repository.GetFormAsync(formId, cancellationToken)
+            ?? throw new InvalidOperationException("Form not found.");
+        var user = currentUserContext.GetCurrentUser();
+        if (!permissionEvaluator.CanSubmitForm(form, user))
+            throw new InvalidOperationException("Current user cannot submit this form.");
+
+        var entries = await repository.GetEntriesAsync(formId, null, cancellationToken);
+        var submitted = entries.Where(entry => entry.Status != EntryStatus.Draft).ToList();
+        return new SubmissionEligibilitySnapshot
+        {
+            TotalSubmissions = submitted.Count,
+            UserSubmissions = user.IsAuthenticated && !string.IsNullOrWhiteSpace(user.Email)
+                ? submitted.Where(entry => string.Equals(entry.SubmittedByEmail, user.Email, StringComparison.OrdinalIgnoreCase))
+                    .Select(entry => new SubmissionHistoryItem(entry.FormVersionId, entry.SubmittedUtc)).ToList()
+                : []
+        };
+    }
+
+    public async Task<IReadOnlyList<EntryRecord>> SearchEntriesAsync(Guid? formId, string? search, CancellationToken cancellationToken = default)
+    {
+        var entries = await repository.GetEntriesAsync(formId, search, cancellationToken);
+        return await FilterVisibleEntriesAsync(entries, cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<EntryRecord>> QueryEntriesAsync(EntryQueryOptions options, CancellationToken cancellationToken = default)
+    {
+        var entries = await repository.QueryEntriesAsync(NormalizeQueryOptions(options), cancellationToken);
+        return await FilterVisibleEntriesAsync(entries, cancellationToken);
+    }
+
+    private async Task<IReadOnlyList<EntryRecord>> FilterVisibleEntriesAsync(IReadOnlyList<EntryRecord> entries, CancellationToken cancellationToken)
+    {
+        var user = currentUserContext.GetCurrentUser();
+        if (!user.IsAuthenticated) return [];
+
+        var forms = new Dictionary<Guid, FormAggregate?>();
+        var visible = new List<EntryRecord>();
+        foreach (var entry in entries)
+        {
+            if (!forms.TryGetValue(entry.FormId, out var form))
+            {
+                form = await repository.GetFormAsync(entry.FormId, cancellationToken);
+                forms.Add(entry.FormId, form);
+            }
+            if (form is not null && permissionEvaluator.CanViewEntry(form, entry, user))
+                visible.Add(ProtectConversation(entry));
+        }
+        return visible;
+    }
 
     public async Task<EntryDetailViewModel?> GetEntryDetailAsync(Guid entryId, CancellationToken cancellationToken = default)
     {
@@ -1721,12 +1835,19 @@ public sealed partial class FormsApplicationService(
             return null;
         }
 
+        var canManage = permissionEvaluator.CanManageForm(form, user);
+        if (!canManage)
+        {
+            definition = serializer.Deserialize(serializer.Serialize(definition));
+            RedactAccessPassword(definition);
+        }
+
         return new EntryDetailViewModel
         {
-            Form = form,
+            Form = canManage ? form : new FormAggregate { Id = form.Id, Name = form.Name, Description = form.Description, Publication = { Slug = form.Publication.Slug, AccessMode = form.Publication.AccessMode } },
             Entry = ProtectConversation(entry, CanReviewConversation(form, user)),
             Definition = definition,
-            CanView = permissionEvaluator.CanViewEntry(form, entry, user),
+            CanView = true,
             CanReviewConversation = CanReviewConversation(form, user),
             HistoricalRenderWarning = warning
         };
@@ -2052,8 +2173,12 @@ public sealed partial class FormsApplicationService(
 
     private static void EnsureCreatorOwnerGrant(FormAggregate form, UserProfile user)
     {
-        if (form.Permissions.Any(p => p.UserId == form.OwnerUserId && p.Role == FormPermissionRole.Owner))
+        var creatorGrant = form.Permissions.FirstOrDefault(p => p.UserId == form.OwnerUserId);
+        if (creatorGrant is not null)
         {
+            creatorGrant.Role = FormPermissionRole.Owner;
+            creatorGrant.ScopeType = "Form";
+            creatorGrant.ScopeValue = null;
             return;
         }
 
@@ -2118,7 +2243,7 @@ public sealed partial class FormsApplicationService(
             ? new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
             : new Dictionary<string, string?>(existingAnswers, StringComparer.OrdinalIgnoreCase);
 
-        foreach (var field in definition.Sections.SelectMany(section => section.Fields))
+        foreach (var field in definition.EnumerateFields().Where(field => field.Kind != FormFieldKind.Group))
         {
             if (field.Prefill.ApplyWhenEmpty &&
                 answers.TryGetValue(field.Id, out var existingValue) &&
@@ -2221,12 +2346,17 @@ public sealed partial class FormsApplicationService(
                 throw new InvalidOperationException($"Duplicate section id '{section.Id}' found.");
             }
 
+            if (!Enum.IsDefined(section.TitleSize) || !Enum.IsDefined(section.TitleAlignment))
+            {
+                throw new InvalidOperationException($"Section '{section.Title}' has invalid title formatting.");
+            }
+
             if (section.Fields.Count == 0)
             {
                 throw new InvalidOperationException($"Section '{section.Title}' must include at least one field.");
             }
 
-            foreach (var field in section.Fields)
+            foreach (var field in section.EnumerateFields())
             {
                 if (string.IsNullOrWhiteSpace(field.Id))
                 {
@@ -2236,6 +2366,16 @@ public sealed partial class FormsApplicationService(
                 if (!fieldIds.Add(field.Id))
                 {
                     throw new InvalidOperationException($"Duplicate field id '{field.Id}' found.");
+                }
+
+                if (field.Kind == FormFieldKind.Group && field.Fields.Count == 0)
+                {
+                    throw new InvalidOperationException($"Group '{field.Label}' must include at least one child field.");
+                }
+
+                if (field.Kind != FormFieldKind.Group && field.Fields.Count > 0)
+                {
+                    throw new InvalidOperationException($"Field '{field.Label}' cannot contain child fields unless it is a Group.");
                 }
 
                 if (definition.FormType == FormType.Guide && field.Kind is FormFieldKind.Signature or FormFieldKind.File)
@@ -2510,7 +2650,7 @@ public sealed partial class FormsApplicationService(
                 }
             }
 
-            foreach (var field in section.Fields)
+            foreach (var field in section.EnumerateFields())
             {
                 ValidateVisibilityStageRules(field.VisibilityCondition, field.VisibilityRules, handoffStages);
                 foreach (var fieldRef in GetConditionReferences(field.VisibilityCondition, field.VisibilityRules))
@@ -2557,7 +2697,7 @@ public sealed partial class FormsApplicationService(
             ValidateLocalizationMap(section.LocalizedTitles, $"Section '{section.Title}' localized titles");
             ValidateLocalizationMap(section.LocalizedDescriptions, $"Section '{section.Title}' localized descriptions");
 
-            foreach (var field in section.Fields)
+            foreach (var field in section.EnumerateFields())
             {
                 ValidateLocalizationMap(field.LocalizedLabels, $"Field '{field.Label}' localized labels");
                 ValidateLocalizationMap(field.LocalizedPlaceholders, $"Field '{field.Label}' localized placeholders");
@@ -2915,7 +3055,7 @@ public sealed partial class FormsApplicationService(
         {
             var clear = incoming.Any(a => string.Equals(a.Key, file.FieldId, StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(a.Value));
             if (!clear) continue;
-            var field = definition.Sections.SelectMany(s => s.Fields).FirstOrDefault(f => string.Equals(f.Id, file.FieldId, StringComparison.OrdinalIgnoreCase));
+            var field = definition.EnumerateFields().FirstOrDefault(f => string.Equals(f.Id, file.FieldId, StringComparison.OrdinalIgnoreCase));
             if (field is null || !CanEditFieldForRole(GetFieldEditableBy(field), actor, steps))
                 throw new InvalidOperationException("File field is not editable by the current user in templated workflow.");
         }
@@ -2956,8 +3096,8 @@ public sealed partial class FormsApplicationService(
                 ? ResolveHandoffStep(oldSteps, draft.Answers)
                 : ResolveTemplatedActorRole(user, draft.Answers, draft.Answers);
 
-            var oldFields = previous.Sections.SelectMany(s => s.Fields).ToList();
-            var newFields = current.Sections.SelectMany(s => s.Fields).ToList();
+            var oldFields = previous.EnumerateFields().ToList();
+            var newFields = current.EnumerateFields().ToList();
             if (oldFields.Any(f => string.IsNullOrWhiteSpace(f.Id)) || newFields.Any(f => string.IsNullOrWhiteSpace(f.Id)) ||
                 oldFields.Select(f => f.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count() != oldFields.Count ||
                 newFields.Select(f => f.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count() != newFields.Count)
@@ -3070,7 +3210,7 @@ public sealed partial class FormsApplicationService(
 
     private static List<string> GetHandoffSteps(FormDefinition definition)
     {
-        if (definition.Sections.SelectMany(s => s.Fields).Any(f => IsReservedMetadata(f.Id)))
+        if (definition.EnumerateFields().Any(f => IsReservedMetadata(f.Id)))
             throw new InvalidOperationException("Field IDs cannot use reserved handoff metadata prefixes.");
         WorkflowStageReferenceValidator.Validate(definition);
         if (!definition.Metadata.TryGetValue(FormSettingsMetadataKey, out var json) || string.IsNullOrWhiteSpace(json)) return [];
@@ -3118,7 +3258,7 @@ public sealed partial class FormsApplicationService(
         if (!definition.Metadata.TryGetValue(FormSettingsMetadataKey, out var json) || string.IsNullOrWhiteSpace(json)) return result;
         using var doc = JsonDocument.Parse(json);
         if (!doc.RootElement.TryGetProperty("handoffSteps", out var array)) return result;
-        var fieldIds = definition.Sections.SelectMany(section => section.Fields).Select(field => field.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var fieldIds = definition.EnumerateFields().Select(field => field.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var stage in array.EnumerateArray())
         {
             var id = stage.GetProperty("id").GetString()!;
@@ -3214,10 +3354,10 @@ public sealed partial class FormsApplicationService(
         var visibilityAnswers = actorRole is not null && steps?.Count > 0
             ? VisibilityEvaluationHelper.WithHandoffStage(answers, actorRole) : answers;
         foreach (var section in definition.Sections.Where(section => VisibilityEvaluationHelper.IsSectionVisible(conditionEvaluator, section, visibilityAnswers)))
-        foreach (var field in section.Fields.Where(field => field.Kind == FormFieldKind.Select && field.MultiSelect && field.Required && !field.ReadOnly
-            && (include is null || include(field))
-            && (actorRole is null || CanEditFieldForRole(GetFieldEditableBy(field), actorRole, steps ?? []))
-            && VisibilityEvaluationHelper.IsFieldVisible(conditionEvaluator, field, visibilityAnswers)))
+        foreach (var field in VisibilityEvaluationHelper.EnumerateVisibleFields(conditionEvaluator, section, visibilityAnswers)
+            .Where(field => field.Kind == FormFieldKind.Select && field.MultiSelect && field.Required && !field.ReadOnly
+                && (include is null || include(field))
+                && (actorRole is null || CanEditFieldForRole(GetFieldEditableBy(field), actorRole, steps ?? []))))
         {
             answers.TryGetValue(field.Id, out var value);
             if (SelectAnswer.Parse(value).Count == 0)
@@ -3232,10 +3372,10 @@ public sealed partial class FormsApplicationService(
             ? VisibilityEvaluationHelper.WithHandoffStage(answers, actorRole) : answers;
         foreach (var section in definition.Sections.Where(section => VisibilityEvaluationHelper.IsSectionVisible(conditionEvaluator, section, visibilityAnswers)))
         {
-            foreach (var field in section.Fields.Where(field => field.Kind == FormFieldKind.Duration
-                && (include is null || include(field))
-                && (actorRole is null || CanEditFieldForRole(GetFieldEditableBy(field), actorRole, steps ?? []))
-                && VisibilityEvaluationHelper.IsFieldVisible(conditionEvaluator, field, visibilityAnswers)))
+            foreach (var field in VisibilityEvaluationHelper.EnumerateVisibleFields(conditionEvaluator, section, visibilityAnswers)
+                .Where(field => field.Kind == FormFieldKind.Duration
+                    && (include is null || include(field))
+                    && (actorRole is null || CanEditFieldForRole(GetFieldEditableBy(field), actorRole, steps ?? []))))
             {
                 answers.TryGetValue(field.Id, out var value);
                 if (string.IsNullOrWhiteSpace(value) && (!field.Required || field.ReadOnly)) continue;
@@ -3252,13 +3392,13 @@ public sealed partial class FormsApplicationService(
         foreach (var section in definition.Sections)
         {
             if (!VisibilityEvaluationHelper.IsSectionVisible(conditionEvaluator, section, visibilityAnswers)) continue;
-            foreach (var field in section.Fields)
+            foreach (var field in VisibilityEvaluationHelper.EnumerateVisibleFields(conditionEvaluator, section, visibilityAnswers))
             {
+                if (field.Kind == FormFieldKind.Group) continue;
                 var informationField = field.Kind == FormFieldKind.Custom &&
                     (string.IsNullOrWhiteSpace(field.CustomKind) || string.Equals(field.CustomKind.Trim(), "information", StringComparison.OrdinalIgnoreCase));
                 if ((include is not null && !include(field)) || !field.Required || field.ReadOnly || field.Kind == FormFieldKind.Checkbox || informationField ||
-                    !CanEditFieldForRole(GetFieldEditableBy(field), actor, steps) ||
-                    !VisibilityEvaluationHelper.IsFieldVisible(conditionEvaluator, field, visibilityAnswers)) continue;
+                    !CanEditFieldForRole(GetFieldEditableBy(field), actor, steps)) continue;
                 if (!answers.TryGetValue(field.Id, out var value) || string.IsNullOrWhiteSpace(value)
                     || (field.Kind == FormFieldKind.Duration && (!DateRangeValue.TryParse(value, out var range) || !range.IsComplete))
                     || (field.Kind == FormFieldKind.Select && field.MultiSelect && SelectAnswer.Parse(value).Count == 0))
@@ -3287,7 +3427,7 @@ public sealed partial class FormsApplicationService(
         IReadOnlyDictionary<string, string?>? baselineAnswers,
         IReadOnlyList<SubmittedFileInput> files)
     {
-        var fields = definition.Sections.SelectMany(section => section.Fields).ToList();
+        var fields = definition.EnumerateFields().Where(field => field.Kind != FormFieldKind.Group).ToList();
         foreach (var file in files)
         {
             var field = fields.FirstOrDefault(f => string.Equals(f.Id, file.FieldId, StringComparison.OrdinalIgnoreCase));
@@ -3315,7 +3455,7 @@ public sealed partial class FormsApplicationService(
 
     private void ApplyFormulaFields(FormDefinition definition, Dictionary<string, string?> answers)
     {
-        foreach (var field in definition.Sections.SelectMany(s => s.Fields))
+        foreach (var field in definition.EnumerateFields().Where(field => field.Kind != FormFieldKind.Group))
         {
             if (IsFormulaField(field))
             {
@@ -3329,7 +3469,7 @@ public sealed partial class FormsApplicationService(
     private static decimal ComputeQuizScore(FormDefinition definition, IReadOnlyDictionary<string, string?> answers)
     {
         var total = 0m;
-        foreach (var field in definition.Sections.SelectMany(s => s.Fields))
+        foreach (var field in definition.EnumerateFields().Where(field => field.Kind != FormFieldKind.Group))
         {
             if (!answers.TryGetValue(field.Id, out var answer) || answer is null)
             {

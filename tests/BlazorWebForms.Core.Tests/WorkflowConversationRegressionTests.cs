@@ -76,12 +76,49 @@ internal static class WorkflowConversationRegressionTests
         Check((await app.GetWorkflowConversationAsync(draft.Id)).Count == 2, "Current reviewer sees the conversation and reply.");
         users.Set("other@example.test");
         await Throws(() => app.GetWorkflowConversationAsync(draft.Id), "Unrelated user cannot read the conversation.");
+        Check(!(await app.SearchEntriesAsync(form.Id, null)).Any(), "Unrelated user cannot list another user's entry.");
+        Check(!(await app.QueryEntriesAsync(new EntryQueryOptions { FormId = form.Id })).Any(), "Unrelated user cannot query another user's entry.");
+        Check(!(await app.GetDashboardAsync()).RecentEntries.Any(e => e.Id == draft.Id), "Dashboard does not expose another user's entry.");
+        var eligibility = await app.GetSubmissionEligibilityAsync(form.Id);
+        Check(eligibility.TotalSubmissions == 1 && eligibility.UserSubmissions.Count == 0, "Eligibility returns only the user's own history and aggregate count.");
         var manager = Guid.NewGuid();
         form.Permissions.Add(new FormPermissionGrant { UserId = manager, Role = FormPermissionRole.Manager });
         users.Set("manager@example.test", manager);
         await Throws(() => app.GetWorkflowConversationAsync(draft.Id), "A manager who is not the assigned approver is not implicitly allowed to read the conversation.");
+        Check((await app.SearchEntriesAsync(form.Id, null)).Any(e => e.Id == draft.Id), "Manager may list submissions for the shared form.");
+        var editor = Guid.NewGuid();
+        var viewer = Guid.NewGuid();
+        var submissionsViewer = Guid.NewGuid();
+        form.Permissions.AddRange([
+            new FormPermissionGrant { UserId = editor, Role = FormPermissionRole.Editor },
+            new FormPermissionGrant { UserId = viewer, Role = FormPermissionRole.BuilderViewer },
+            new FormPermissionGrant { UserId = submissionsViewer, Role = FormPermissionRole.Viewer }
+        ]);
+        form.DraftDefinition.Metadata["form.settings"] = "{\"accessPassword\":\"secret\",\"maxSubmissions\":3}";
+        form.Webhooks.Add(new FormWebhookDefinition { Url = "https://example.test/", Headers = { ["Authorization"] = "secret" } });
+        users.Set("viewer@example.test", viewer);
+        var viewerState = await app.GetBuilderStateAsync(form.Id);
+        Check(!viewerState.CanEdit && !viewerState.CanManage && viewerState.Form.Webhooks.Count == 0 && !viewerState.Form.DraftDefinition.Metadata["form.settings"].Contains("secret"), "Read-only builder redacts management secrets.");
+        await Throws(() => app.SaveDraftAsync(new SaveDraftRequest { FormId = form.Id }), "Builder viewer cannot save a draft.");
+        Check(!(await app.SearchEntriesAsync(form.Id, null)).Any(), "Builder viewer cannot view submissions.");
+        users.Set("editor@example.test", editor);
+        var editorState = await app.GetBuilderStateAsync(form.Id);
+        Check(editorState.CanEdit && !editorState.CanManage, "Editor can edit but cannot manage sharing.");
+        editorState.Form.DraftDefinition.Metadata["form.settings"] = "{}";
+        await app.SaveDraftAsync(new SaveDraftRequest { FormId = form.Id, Name = "Edited", Definition = editorState.Form.DraftDefinition });
+        Check(form.Name == "Edited" && form.Permissions.Any(p => p.UserId == manager) && form.Webhooks.Count == 1 && form.DraftDefinition.Metadata["form.settings"].Contains("secret"), "Editor save preserves sharing, webhooks and form settings.");
+        await Throws(() => app.PublishAsync(form.Id), "Editor cannot publish.");
+        users.Set("submissions@example.test", submissionsViewer);
+        Check((await app.SearchEntriesAsync(form.Id, null)).Any(e => e.Id == draft.Id), "Submissions viewer can list entries.");
+        var submissionsDetail = await app.GetEntryDetailAsync(draft.Id);
+        Check(submissionsDetail!.Form.Permissions.Count == 0 && submissionsDetail.Form.Webhooks.Count == 0 && submissionsDetail.Form.Versions.Count == 0, "Submission details do not expose form management data.");
+        await Throws(() => app.ReviseEntryAsync(draft.Id, new Dictionary<string, string?>()), "Submissions viewer cannot revise another user's response.");
+        await Throws(() => app.GetBuilderStateAsync(form.Id), "Submissions viewer cannot open the editor.");
         users.Set("owner@example.test", owner);
         Check((await app.GetWorkflowConversationAsync(draft.Id)).Count == 2, "Form owner can review the thread.");
+        await Throws(() => app.UpsertManagePermissionAsync(form.Id, new FormPermissionGrant { UserId = owner, Role = FormPermissionRole.Editor }), "Creator cannot be demoted through permission updates.");
+        var savedForm = await app.SaveDraftAsync(new SaveDraftRequest { FormId = form.Id, Name = form.Name, Slug = form.Publication.Slug, Definition = form.DraftDefinition, Permissions = [new FormPermissionGrant { UserId = owner, Role = FormPermissionRole.Editor }] });
+        Check(savedForm.Permissions.Count(p => p.UserId == owner) == 1 && savedForm.Permissions.Single(p => p.UserId == owner).Role == FormPermissionRole.Owner, "Draft saves preserve one creator owner grant.");
         var ownerDetail = await app.GetEntryDetailAsync(draft.Id);
         Check(ownerDetail!.CanReviewConversation && ownerDetail.Entry.ApprovalAuditTrail.Any(a => a.Reason == "Please correct the answer."), "Owner can review legacy approval audit reasons.");
         await app.ExportEntryPdfAsync(draft.Id);
@@ -95,6 +132,47 @@ internal static class WorkflowConversationRegressionTests
         users.Set("granted-owner@example.test", grantedOwner);
         Check((await app.GetWorkflowConversationAsync(draft.Id)).Count == 2, "Granted owner can review the thread.");
         Check(submittedAgain.ConversationMessages.Count == 0, "Submission result never exposes the thread.");
+        var protectedDefinition = new FormDefinition { Metadata = { ["form.settings"] = "{\"passwordProtected\":true,\"accessPassword\":\"secret\",\"maxSubmissions\":3,\"maxSubmissionsPerUser\":2,\"maxSubmissionsPerUserTimeUnit\":\"Week\",\"allowResubmitOnNewVersion\":true,\"scheduleStartUtc\":\"2020-01-01T00:00:00Z\",\"scheduleEndUtc\":\"2099-01-01T00:00:00Z\"}" } };
+        var protectedForm = new FormAggregate { Name = "Protected", Publication = { Slug = "protected", AccessMode = FormAccessMode.Public } };
+        protectedForm.Versions.Add(new FormVersionRecord { VersionNumber = 1, DefinitionJson = serializer.Serialize(protectedDefinition) });
+        protectedForm.Webhooks.Add(new FormWebhookDefinition { Url = "https://example.test/", Headers = { ["Authorization"] = "secret" } });
+        await repository.SaveFormAsync(protectedForm);
+        var published = await app.GetPublishedFormAsync("protected");
+        Check(published!.RequiresPassword && !published.Definition.Metadata["form.settings"].Contains("secret") && !published.Version.DefinitionJson.Contains("secret") && published.Form.Webhooks.Count == 0, "Published form redacts password and management data.");
+        Check(!await app.VerifyPublishedFormPasswordAsync(protectedForm.Id, "wrong") && await app.VerifyPublishedFormPasswordAsync(protectedForm.Id, "secret"), "Published password verification checks the supplied password.");
+        await Throws(() => app.SubmitEntryAsync(protectedForm.Id, new SubmitEntryRequest { AccessPassword = "wrong" }), "Submission rejects an incorrect password.");
+        await app.SubmitEntryAsync(protectedForm.Id, new SubmitEntryRequest { AccessPassword = "secret" });
+        var guard = repository.LastSubmissionGuard;
+        Check(guard is not null && guard.FormVersionId == protectedForm.Versions[0].Id && guard.MaxSubmissions == 3 && guard.MaxSubmissionsPerUser == 2 && guard.UserWindowTimeUnit == "Week" && guard.EnforceVersionPolicy && guard.AllowResubmitOnNewVersion && guard.OpenUtc == DateTimeOffset.Parse("2020-01-01T00:00:00Z") && guard.CloseUtc == DateTimeOffset.Parse("2099-01-01T00:00:00Z"), "Submission passes the published restrictions to the atomic repository operation.");
+
+        var newDefinition = new FormDefinition { Title = "Hashed", Metadata = { ["form.settings"] = "{\"passwordProtected\":true,\"accessPassword\":\"new-secret\",\"captchaEnabled\":true}" }, Sections = [new FormSectionDefinition { Fields = [new FormFieldDefinition { Id = "answer", Label = "Answer" }] }] };
+        var hashedForm = await app.SaveDraftAsync(new SaveDraftRequest { Name = "Hashed", Slug = "hashed", AccessMode = FormAccessMode.Public, Definition = newDefinition });
+        var storedSettings = hashedForm.DraftDefinition.Metadata["form.settings"];
+        Check(!storedSettings.Contains("new-secret") && storedSettings.Contains("accessPasswordHash"), "Saving hashes the password instead of storing plaintext.");
+        await app.PublishAsync(hashedForm.Id);
+        Check(await app.VerifyPublishedFormPasswordAsync(hashedForm.Id, "new-secret") && !await app.VerifyPublishedFormPasswordAsync(hashedForm.Id, "wrong"), "Published hashed passwords verify correctly.");
+        var hashedPublished = await app.GetPublishedFormAsync("hashed");
+        Check(!hashedPublished!.Version.DefinitionJson.Contains("accessPasswordHash"), "Published definitions do not expose password verifiers.");
+        await Throws(() => app.SubmitEntryAsync(hashedForm.Id, new SubmitEntryRequest { AccessPassword = "new-secret", Honeypot = "filled" }), "Server rejects a filled honeypot.");
+        await app.SubmitEntryAsync(hashedForm.Id, new SubmitEntryRequest { AccessPassword = "new-secret" });
+        await app.SaveDraftAsync(new SaveDraftRequest { FormId = hashedForm.Id, Name = "Hashed", Slug = "hashed", AccessMode = FormAccessMode.Public, Definition = hashedForm.DraftDefinition });
+        await app.PublishAsync(hashedForm.Id);
+        Check(await app.VerifyPublishedFormPasswordAsync(hashedForm.Id, "new-secret"), "Saving unrelated settings preserves the password verifier.");
+        var replacement = System.Text.Json.Nodes.JsonNode.Parse(hashedForm.DraftDefinition.Metadata["form.settings"])!.AsObject();
+        replacement["accessPassword"] = "replacement-secret";
+        hashedForm.DraftDefinition.Metadata["form.settings"] = replacement.ToJsonString();
+        await app.SaveDraftAsync(new SaveDraftRequest { FormId = hashedForm.Id, Name = "Hashed", Slug = "hashed", AccessMode = FormAccessMode.Public, Definition = hashedForm.DraftDefinition });
+        await app.PublishAsync(hashedForm.Id);
+        Check(await app.VerifyPublishedFormPasswordAsync(hashedForm.Id, "replacement-secret") && !await app.VerifyPublishedFormPasswordAsync(hashedForm.Id, "new-secret"), "Changing the password replaces the previous verifier.");
+        var unprotected = System.Text.Json.Nodes.JsonNode.Parse(hashedForm.DraftDefinition.Metadata["form.settings"])!.AsObject();
+        unprotected["passwordProtected"] = false;
+        hashedForm.DraftDefinition.Metadata["form.settings"] = unprotected.ToJsonString();
+        await app.SaveDraftAsync(new SaveDraftRequest { FormId = hashedForm.Id, Name = "Hashed", Slug = "hashed", AccessMode = FormAccessMode.Public, Definition = hashedForm.DraftDefinition });
+        Check(!hashedForm.DraftDefinition.Metadata["form.settings"].Contains("accessPasswordHash"), "Disabling password protection removes its verifier from the draft.");
+        await app.PublishAsync(hashedForm.Id);
+        Check(!(await app.GetPublishedFormAsync("hashed"))!.RequiresPassword, "Disabling protection takes effect when the new version is published.");
+        hashedForm.Publication.RequireCaptcha = true;
+        await Throws(() => app.SubmitEntryAsync(hashedForm.Id, new SubmitEntryRequest { CaptchaToken = "unverified" }), "A missing CAPTCHA provider must not accept submissions.");
         var invalidDefinition = new FormDefinition
         {
             Metadata = { ["form.settings"] = "{\"templatedFormEnabled\":true,\"handoffSteps\":[{\"id\":\"p1\",\"name\":\"P1\"},{\"id\":\"p2\",\"name\":\"P2\",\"conversationEnabled\":\"true\"}]}" }

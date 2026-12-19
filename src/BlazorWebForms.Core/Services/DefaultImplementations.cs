@@ -176,12 +176,21 @@ internal sealed class DefaultPermissionEvaluator : IPermissionEvaluator
     private static bool IsAdmin(UserProfile user) => user.Roles.Contains(FormPermissionRole.Admin);
 
     public bool CanManageForm(FormAggregate form, UserProfile user) =>
-        IsAdmin(user) ||
-        form.OwnerUserId == user.UserId ||
-        user.Roles.Contains(FormPermissionRole.Owner) ||
-        form.Permissions.Any(p => p.UserId == user.UserId &&
-                                  (p.Role == FormPermissionRole.Owner || p.Role == FormPermissionRole.Manager) &&
-                                  (string.IsNullOrWhiteSpace(p.ScopeType) || p.ScopeType.Equals("Form", StringComparison.OrdinalIgnoreCase) || p.ScopeType.Equals("Global", StringComparison.OrdinalIgnoreCase)));
+        user.IsAuthenticated && (
+            IsAdmin(user) ||
+            user.Roles.Contains(FormPermissionRole.Owner) ||
+            (user.UserId != Guid.Empty && (form.OwnerUserId == user.UserId ||
+                form.Permissions.Any(p => p.UserId == user.UserId &&
+                    (p.Role == FormPermissionRole.Owner || p.Role == FormPermissionRole.Manager) &&
+                    (string.IsNullOrWhiteSpace(p.ScopeType) || p.ScopeType.Equals("Form", StringComparison.OrdinalIgnoreCase) || p.ScopeType.Equals("Global", StringComparison.OrdinalIgnoreCase))))));
+
+    private static bool HasGrant(FormAggregate form, UserProfile user, params FormPermissionRole[] roles) =>
+        user.IsAuthenticated && user.UserId != Guid.Empty && form.Permissions.Any(p => p.UserId == user.UserId &&
+            roles.Contains(p.Role) && (string.IsNullOrWhiteSpace(p.ScopeType) || p.ScopeType.Equals("Form", StringComparison.OrdinalIgnoreCase) || p.ScopeType.Equals("Global", StringComparison.OrdinalIgnoreCase)));
+
+    public bool CanEditForm(FormAggregate form, UserProfile user) => CanManageForm(form, user) || HasGrant(form, user, FormPermissionRole.Editor);
+    public bool CanViewBuilder(FormAggregate form, UserProfile user) => CanEditForm(form, user) || HasGrant(form, user, FormPermissionRole.BuilderViewer);
+    public bool CanViewSubmissions(FormAggregate form, UserProfile user) => CanManageForm(form, user) || HasGrant(form, user, FormPermissionRole.Viewer, FormPermissionRole.SelfViewer);
 
     public bool CanSubmitForm(FormAggregate form, UserProfile user) =>
         form.Publication.AccessMode == FormAccessMode.Public ||
@@ -189,15 +198,16 @@ internal sealed class DefaultPermissionEvaluator : IPermissionEvaluator
         user.IsAuthenticated;
 
     public bool CanViewEntry(FormAggregate form, EntryRecord entry, UserProfile user) =>
-        IsAdmin(user) ||
-        CanManageForm(form, user) ||
-        entry.ApprovalSteps.Any(s => string.Equals(s.ApproverEmail, user.Email, StringComparison.OrdinalIgnoreCase)
-                                  || s.Acceptors.Any(a => string.Equals(a.Email, user.Email, StringComparison.OrdinalIgnoreCase))
-                                  || string.Equals(s.DelegatedToEmail, user.Email, StringComparison.OrdinalIgnoreCase)) ||
-        string.Equals(entry.SubmittedByEmail, user.Email, StringComparison.OrdinalIgnoreCase) ||
-        form.Permissions.Any(p => p.UserId == user.UserId &&
-                                  (p.Role == FormPermissionRole.Viewer || p.Role == FormPermissionRole.SelfViewer) &&
-                                  (string.IsNullOrWhiteSpace(p.ScopeType) || p.ScopeType.Equals("Form", StringComparison.OrdinalIgnoreCase) || p.ScopeType.Equals("Global", StringComparison.OrdinalIgnoreCase)));
+        user.IsAuthenticated && (
+            CanManageForm(form, user) ||
+            (!string.IsNullOrWhiteSpace(user.Email) &&
+                (entry.ApprovalSteps.Any(s => string.Equals(s.ApproverEmail, user.Email, StringComparison.OrdinalIgnoreCase)
+                                           || s.Acceptors.Any(a => string.Equals(a.Email, user.Email, StringComparison.OrdinalIgnoreCase))
+                                           || string.Equals(s.DelegatedToEmail, user.Email, StringComparison.OrdinalIgnoreCase)) ||
+                 string.Equals(entry.SubmittedByEmail, user.Email, StringComparison.OrdinalIgnoreCase))) ||
+            (user.UserId != Guid.Empty && form.Permissions.Any(p => p.UserId == user.UserId &&
+                (p.Role == FormPermissionRole.Viewer || p.Role == FormPermissionRole.SelfViewer) &&
+                (string.IsNullOrWhiteSpace(p.ScopeType) || p.ScopeType.Equals("Form", StringComparison.OrdinalIgnoreCase) || p.ScopeType.Equals("Global", StringComparison.OrdinalIgnoreCase)))));
 }
 
 /// <summary>No-op implementation of <see cref="IWebhookDispatcher"/>. Used when no real dispatcher is registered.</summary>
@@ -252,11 +262,11 @@ internal sealed class SimpleFormulaEvaluator : IFormulaEvaluator
     }
 }
 
-/// <summary>Pass-through CAPTCHA validator. Always returns <c>true</c>. Replace via DI with a real provider.</summary>
+/// <summary>Rejects CAPTCHA validation until a real provider is configured.</summary>
 internal sealed class NoOpCaptchaValidator : ICaptchaValidator
 {
     public Task<bool> ValidateAsync(string token, CancellationToken cancellationToken = default) =>
-        Task.FromResult(true);
+        throw new InvalidOperationException("CAPTCHA validation is required but no validator is configured.");
 }
 
 /// <summary>No-op analytics store. All tracking calls are silent no-ops.</summary>
@@ -330,6 +340,9 @@ public static class ResponsePipeHelper
             {
                 Id = section.Id,
                 Title = Pipe(section.Title, answers),
+                ShowTitle = section.ShowTitle,
+                TitleSize = section.TitleSize,
+                TitleAlignment = section.TitleAlignment,
                 Description = Pipe(section.Description, answers),
                 VisibilityCondition = section.VisibilityCondition,
                 VisibilityRules = section.VisibilityRules,
@@ -340,70 +353,17 @@ public static class ResponsePipeHelper
                 Branches = section.Branches
             };
 
-            foreach (var field in section.Fields)
+            FormFieldDefinition PipeField(FormFieldDefinition field)
             {
-                pipedSection.Fields.Add(new FormFieldDefinition
-                {
-                    Id = field.Id,
-                    Kind = field.Kind,
-                    Label = Pipe(field.Label, answers),
-                    Placeholder = Pipe(field.Placeholder, answers),
-                    HelpText = Pipe(field.HelpText, answers),
-                    Required = field.Required,
-                    Searchable = field.Searchable,
-                    MultiSelect = field.MultiSelect,
-                    AutoComplete = field.AutoComplete,
-                    ReadOnly = field.ReadOnly,
-                    RegexPattern = field.RegexPattern,
-                    DefaultValue = field.DefaultValue,
-                    ValidationHint = field.ValidationHint,
-                    Prefill = field.Prefill,
-                    VisibilityCondition = field.VisibilityCondition,
-                    VisibilityRules = field.VisibilityRules,
-                    Layout = field.Layout,
-                    RepeatableItemLabel = field.RepeatableItemLabel,
-                    RepeatableAddButtonText = field.RepeatableAddButtonText,
-                    MinItems = field.MinItems,
-                    MaxItems = field.MaxItems,
-                    RepeatableColumns = field.RepeatableColumns,
-                    NumberDisplayKind = field.NumberDisplayKind,
-                    NumberUnit = field.NumberUnit,
-                    MinValue = field.MinValue,
-                    MaxValue = field.MaxValue,
-                    NumberStep = field.NumberStep,
-                    RankCount = field.RankCount,
-                    LocalizedLabels = field.LocalizedLabels,
-                    LocalizedPlaceholders = field.LocalizedPlaceholders,
-                    LocalizedHelpTexts = field.LocalizedHelpTexts,
-                    LocalizedValidationHints = field.LocalizedValidationHints,
-                    MaxFileSizeBytes = field.MaxFileSizeBytes,
-                    MaxFileCount = field.MaxFileCount,
-                    AllowedMimeTypes = field.AllowedMimeTypes,
-                    AllowedExtensions = field.AllowedExtensions,
-                    Options = field.Options,
-                    MatrixRows = field.MatrixRows,
-                    MatrixColumns = field.MatrixColumns,
-                    MatrixLimitOneResponsePerColumn = field.MatrixLimitOneResponsePerColumn,
-                    MatrixShuffleRowOrder = field.MatrixShuffleRowOrder,
-                    CustomKind = field.CustomKind,
-                    Metadata = field.Metadata,
-                    MaxLength = field.MaxLength,
-                    MinLength = field.MinLength,
-                    MaxWords = field.MaxWords,
-                    MinWords = field.MinWords,
-                    FormulaExpression = field.FormulaExpression,
-                    LookupSourceUrl = field.LookupSourceUrl,
-                    LookupValuePath = field.LookupValuePath,
-                    LookupLabelPath = field.LookupLabelPath,
-                    LookupMinChars = field.LookupMinChars,
-                    LookupMaxResults = field.LookupMaxResults,
-                    LookupDebounceMs = field.LookupDebounceMs,
-                    LookupDisplay = field.LookupDisplay,
-                    ScoreWeight = field.ScoreWeight,
-                    CorrectAnswer = field.CorrectAnswer
-                });
+                var clone = JsonSerializer.Deserialize<FormFieldDefinition>(JsonSerializer.Serialize(field)) ?? new FormFieldDefinition();
+                clone.Label = Pipe(field.Label, answers);
+                clone.Placeholder = Pipe(field.Placeholder, answers);
+                clone.HelpText = Pipe(field.HelpText, answers);
+                clone.Fields = field.Fields.Select(PipeField).ToList();
+                return clone;
             }
 
+            pipedSection.Fields = section.Fields.Select(PipeField).ToList();
             piped.Sections.Add(pipedSection);
         }
 

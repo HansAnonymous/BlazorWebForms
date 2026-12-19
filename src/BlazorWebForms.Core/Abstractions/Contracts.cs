@@ -129,6 +129,10 @@ public interface IPermissionEvaluator
     bool CanManageForm(FormAggregate form, UserProfile user);
     bool CanSubmitForm(FormAggregate form, UserProfile user);
     bool CanViewEntry(FormAggregate form, EntryRecord entry, UserProfile user);
+    bool CanCreateForm(UserProfile user) => user.IsAuthenticated;
+    bool CanEditForm(FormAggregate form, UserProfile user) => CanManageForm(form, user);
+    bool CanViewBuilder(FormAggregate form, UserProfile user) => CanEditForm(form, user);
+    bool CanViewSubmissions(FormAggregate form, UserProfile user) => CanManageForm(form, user);
 
     /// <summary>Allows administrators and form owners, but not managers, to review workflow conversations.</summary>
     bool CanReviewWorkflowConversation(FormAggregate form, UserProfile user) =>
@@ -154,6 +158,9 @@ public interface IFormsRepository
     Task<EntryRecord?> GetEntryAsync(Guid entryId, CancellationToken cancellationToken = default);
     Task<EntryRecord?> GetDraftEntryAsync(Guid formId, string submittedByEmail, CancellationToken cancellationToken = default);
     Task SaveEntryAsync(EntryRecord entry, CancellationToken cancellationToken = default);
+    /// <summary>Checks submission restrictions and saves in one transaction, including draft concurrency when a token is supplied.</summary>
+    Task SaveSubmissionIfAllowedAsync(EntryRecord entry, byte[]? expectedToken, SubmissionCommitGuard guard, CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("This repository does not support atomic submission restrictions.");
     /// <summary>Atomically saves an existing draft only if its repository-issued token still matches; updates the token on success.</summary>
     Task SaveDraftEntryIfUnchangedAsync(EntryRecord entry, byte[] expectedToken, CancellationToken cancellationToken = default) =>
         throw new NotSupportedException("This repository does not support atomic draft concurrency checks.");
@@ -215,8 +222,8 @@ public interface IFormulaEvaluator
 }
 
 /// <summary>
-/// Validates a CAPTCHA token supplied by the client. The default implementation is a pass-through
-/// that always returns <c>true</c>. Replace with a real provider (reCAPTCHA, hCaptcha, Turnstile) via DI.
+/// Validates a CAPTCHA token supplied by the client. The default implementation rejects validation
+/// until a real provider (reCAPTCHA, hCaptcha, Turnstile) is registered via DI.
 /// </summary>
 public interface ICaptchaValidator
 {

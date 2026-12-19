@@ -102,11 +102,12 @@ internal sealed class TextPdfExporter(
         foreach (var section in definition.Sections)
         {
             var sectionTitle = FormLocalizationResolver.ResolveText(section.Title, section.LocalizedTitles, definition.DefaultCulture, definition.DefaultCulture);
-            foreach (var field in section.Fields)
+            foreach (var field in section.EnumeratePdfFields().Where(field => field.Kind != FormFieldKind.Group))
             {
                 var label = FormLocalizationResolver.ResolveText(field.Label, field.LocalizedLabels, definition.DefaultCulture, definition.DefaultCulture);
                 entry.Answers.TryGetValue(field.Id, out var value);
-                yield return $"[{sectionTitle}] {label} ({field.Id}): {value}";
+                var sectionPrefix = section.ShowTitle ? $"[{sectionTitle}] " : string.Empty;
+                yield return $"{sectionPrefix}{label} ({field.Id}): {value}";
             }
         }
     }

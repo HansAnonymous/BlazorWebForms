@@ -32,8 +32,7 @@ public static class ServiceCollectionExtensions
         services.AddDbContext<BlazorWebFormsDbContext>(builder =>
             builder.UseSqlServer(options.ConnectionString, sqlOptions =>
                 sqlOptions.EnableRetryOnFailure(maxRetryCount: 5, maxRetryDelay: TimeSpan.FromSeconds(5), errorNumbersToAdd: null))
-                .LogTo(Console.WriteLine, LogLevel.Information)
-                .EnableSensitiveDataLogging());
+                .LogTo(Console.WriteLine, LogLevel.Information));
         services.AddScoped<IFormsRepository, EfFormsRepository>();
 
         services.TryAddSingleton<IFileStorage, LocalFileStorage>();

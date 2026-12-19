@@ -25,7 +25,7 @@ public sealed class WorkflowActionDispatcher
         ArgumentNullException.ThrowIfNull(actions);
         ArgumentNullException.ThrowIfNull(definition);
         var ids = new HashSet<string>(StringComparer.Ordinal);
-        var fields = definition.Sections.SelectMany(section => section.Fields).Select(field => field.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var fields = definition.EnumerateFields().Select(field => field.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var action in actions)
         {
             if (action is null || string.IsNullOrWhiteSpace(action.Id) || action.Id != action.Id.Trim() || !ids.Add(action.Id))

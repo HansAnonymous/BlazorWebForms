@@ -44,6 +44,13 @@ internal static class IsolatedUnitTests
         Assert(!evaluator.CanManageForm(form, anonUser), "Anonymous user cannot manage form.");
         Assert(!evaluator.CanManageForm(form, approverUser), "Approver role alone cannot manage form.");
 
+        var missingIdentity = new UserProfile { IsAuthenticated = true, UserId = Guid.Empty, Email = string.Empty };
+        var missingOwner = MakeForm(ownerUserId: Guid.Empty);
+        missingOwner.Permissions.Add(new FormPermissionGrant { UserId = Guid.Empty, Role = FormPermissionRole.Manager });
+        Assert(!evaluator.CanManageForm(missingOwner, missingIdentity), "Missing user IDs do not match empty owner or manager grants.");
+        var anonymousWithAdminRole = new UserProfile { IsAuthenticated = false, Roles = [FormPermissionRole.Admin] };
+        Assert(!evaluator.CanManageForm(form, anonymousWithAdminRole), "An unauthenticated admin claim cannot manage a form.");
+
         var ownerByIdUser = MakeUser(roles: []);
         var ownedForm = MakeForm(ownerUserId: ownerByIdUser.UserId);
         Assert(evaluator.CanManageForm(ownedForm, ownerByIdUser), "Form owner by UserId can manage form.");
@@ -58,6 +65,19 @@ internal static class IsolatedUnitTests
             ScopeType = "Form"
         });
         Assert(evaluator.CanManageForm(formWithManagerPerm, managerPermUser), "User with Manager permission on form can manage.");
+
+        var editor = MakeUser(roles: []);
+        var builderViewer = MakeUser(roles: []);
+        var submissionsViewer = MakeUser(roles: []);
+        var sharedForm = MakeForm(Guid.NewGuid());
+        sharedForm.Permissions.AddRange([
+            new FormPermissionGrant { UserId = editor.UserId, Role = FormPermissionRole.Editor },
+            new FormPermissionGrant { UserId = builderViewer.UserId, Role = FormPermissionRole.BuilderViewer },
+            new FormPermissionGrant { UserId = submissionsViewer.UserId, Role = FormPermissionRole.Viewer }
+        ]);
+        Assert(evaluator.CanEditForm(sharedForm, editor) && evaluator.CanViewBuilder(sharedForm, editor) && !evaluator.CanManageForm(sharedForm, editor), "Editor can edit but cannot manage sharing.");
+        Assert(evaluator.CanViewBuilder(sharedForm, builderViewer) && !evaluator.CanEditForm(sharedForm, builderViewer) && !evaluator.CanViewSubmissions(sharedForm, builderViewer), "Builder viewer has read-only builder access, not submission access.");
+        Assert(evaluator.CanViewSubmissions(sharedForm, submissionsViewer) && !evaluator.CanViewBuilder(sharedForm, submissionsViewer), "Legacy viewer grant gives submissions access, not builder access.");
 
         var ownerPermUser = MakeUser(roles: []);
         var formWithOwnerPerm = MakeForm(ownerUserId: Guid.NewGuid());
@@ -129,6 +149,13 @@ internal static class IsolatedUnitTests
         var randomUser = MakeUser(roles: []);
         randomUser.Email = "random@example.com";
         Assert(!evaluator.CanViewEntry(form, entry, randomUser), "Random user cannot view entry.");
+
+        var entryWithMissingEmails = new EntryRecord { FormId = form.Id, SubmittedByEmail = string.Empty };
+        entryWithMissingEmails.ApprovalSteps.Add(new ApprovalStepRecord { ApproverEmail = string.Empty, DelegatedToEmail = string.Empty });
+        Assert(!evaluator.CanViewEntry(form, entryWithMissingEmails, missingIdentity), "Blank participant emails do not authorize a user with no email.");
+        Assert(!evaluator.CanViewEntry(form, entryWithMissingEmails, new UserProfile { IsAuthenticated = false, Email = string.Empty }), "An anonymous user cannot view an entry with blank participant emails.");
+        missingOwner.Permissions.Add(new FormPermissionGrant { UserId = Guid.Empty, Role = FormPermissionRole.Viewer });
+        Assert(!evaluator.CanViewEntry(missingOwner, entry, missingIdentity), "An empty user ID does not match an empty viewer grant.");
 
         var viewerPermUser = MakeUser(roles: []);
         var formWithViewerPerm = MakeForm(ownerUserId: Guid.NewGuid());
@@ -1017,9 +1044,11 @@ internal static class IsolatedUnitTests
         var newBuilderState = await app.GetBuilderStateAsync(null);
         Assert(newBuilderState is not null && newBuilderState.CanManage, "GetBuilderStateAsync with null creates new empty form.");
 
-        // GetBuilderStateAsync - nonexistent formId creates empty form
-        var missingBuilderState = await app.GetBuilderStateAsync(Guid.NewGuid());
-        Assert(missingBuilderState is not null, "GetBuilderStateAsync with nonexistent id returns empty form.");
+        // GetBuilderStateAsync - nonexistent formId cannot open a new form
+        var missingBuilderBlocked = false;
+        try { await app.GetBuilderStateAsync(Guid.NewGuid()); }
+        catch (InvalidOperationException) { missingBuilderBlocked = true; }
+        Assert(missingBuilderBlocked, "GetBuilderStateAsync rejects a nonexistent id.");
 
         // SaveDraftSubmissionAsync - form not found
         var draftMissingFormBlocked = false;
@@ -1409,6 +1438,9 @@ internal sealed class TestFakeRepository : IFormsRepository
         }
         return Task.CompletedTask;
     }
+
+    public Task SaveSubmissionIfAllowedAsync(EntryRecord entry, byte[]? expectedToken, SubmissionCommitGuard guard, CancellationToken cancellationToken = default) =>
+        expectedToken is null ? SaveEntryAsync(entry, cancellationToken) : SaveDraftEntryIfUnchangedAsync(entry, expectedToken, cancellationToken);
 
     public async Task SaveDraftEntryIfUnchangedAsync(EntryRecord entry, byte[] expectedToken, CancellationToken cancellationToken = default)
     {

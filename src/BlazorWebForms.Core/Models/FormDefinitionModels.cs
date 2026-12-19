@@ -2,7 +2,7 @@ namespace BlazorWebForms.Core.Models;
 
 public sealed class FormDefinition
 {
-    public static int CurrentSchemaVersion => 6;
+    public static int CurrentSchemaVersion => 8;
 
     public int SchemaVersion { get; set; } = CurrentSchemaVersion;
     public string Title { get; set; } = string.Empty;
@@ -51,6 +51,9 @@ public sealed class FormSectionDefinition
 {
     public string Id { get; set; } = $"section-{Guid.NewGuid():N}";
     public string Title { get; set; } = "New section";
+    public bool ShowTitle { get; set; } = true;
+    public SectionTitleSize TitleSize { get; set; } = SectionTitleSize.Default;
+    public SectionTitleAlignment TitleAlignment { get; set; } = SectionTitleAlignment.Left;
     public string Description { get; set; } = string.Empty;
     public string? VisibilityCondition { get; set; }
     public VisibilityConditionDefinition? VisibilityRules { get; set; }
@@ -76,6 +79,12 @@ public sealed class FormFieldDefinition
     public string HelpText { get; set; } = string.Empty;
     public bool Required { get; set; }
     public bool Searchable { get; set; }
+    /// <summary>When true, this field and any child fields are omitted from PDF exports.</summary>
+    public bool HideFromPdf { get; set; }
+    /// <summary>Allows a group or information field to be collapsed on screen; content remains included in PDF exports.</summary>
+    public bool IsCollapsible { get; set; }
+    /// <summary>Ordered child fields used when <see cref="Kind"/> is <see cref="FormFieldKind.Group"/>.</summary>
+    public List<FormFieldDefinition> Fields { get; set; } = [];
     /// <summary>Allow multiple selections; answers are JSON arrays of option values.</summary>
     public bool MultiSelect { get; set; }
     /// <summary>Display select choices in a searchable autocomplete control.</summary>

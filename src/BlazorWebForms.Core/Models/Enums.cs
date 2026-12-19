@@ -27,7 +27,24 @@ public enum FormFieldKind
     MatrixSingle,
     /// <summary>Matrix/grid where each row accepts multiple selections from the configured columns.</summary>
     MatrixMulti,
-    Duration
+    Duration,
+    /// <summary>Container field that groups child fields for shared conditions and nested layout.</summary>
+    Group
+}
+
+public enum SectionTitleSize
+{
+    Default,
+    Small,
+    Large
+}
+
+public enum SectionTitleAlignment
+{
+    Left,
+    Center,
+    Right,
+    Justify
 }
 
 public enum NumberDisplayKind
@@ -73,7 +90,9 @@ public enum FormPermissionRole
     Submitter,
     Viewer,
     SelfViewer,
-    Admin
+    Admin,
+    Editor,
+    BuilderViewer
 }
 
 public enum EntryStatus

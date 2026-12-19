@@ -40,6 +40,12 @@ if (args.Contains("--conversation-concurrency"))
     return;
 }
 
+if (args.Contains("--submission-restrictions"))
+{
+    await SubmissionRestrictionsRegressionTests.RunAsync();
+    return;
+}
+
 var services = new ServiceCollection();
 services.AddBlazorWebFormsCore();
 services.AddBlazorWebFormsSqlServer(options =>

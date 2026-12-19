@@ -53,4 +53,43 @@ public static class VisibilityEvaluationHelper
 
         return evaluator.IsVisible(field.VisibilityCondition, answers);
     }
+
+    public static IEnumerable<FormFieldDefinition> EnumerateVisibleFields(
+        IConditionEvaluator evaluator,
+        FormSectionDefinition section,
+        IReadOnlyDictionary<string, string?> answers)
+    {
+        if (!IsSectionVisible(evaluator, section, answers))
+        {
+            yield break;
+        }
+
+        foreach (var field in section.Fields)
+        {
+            foreach (var item in EnumerateVisibleFields(evaluator, field, answers))
+            {
+                yield return item;
+            }
+        }
+    }
+
+    public static IEnumerable<FormFieldDefinition> EnumerateVisibleFields(
+        IConditionEvaluator evaluator,
+        FormFieldDefinition field,
+        IReadOnlyDictionary<string, string?> answers)
+    {
+        if (!IsFieldVisible(evaluator, field, answers))
+        {
+            yield break;
+        }
+
+        yield return field;
+        foreach (var child in field.Fields)
+        {
+            foreach (var item in EnumerateVisibleFields(evaluator, child, answers))
+            {
+                yield return item;
+            }
+        }
+    }
 }

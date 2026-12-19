@@ -1087,6 +1087,14 @@ internal sealed class EfFormsRepository : IFormsRepository
     public Task SaveEntryAsync(EntryRecord entry, CancellationToken cancellationToken = default) =>
         SaveEntryCoreAsync(entry, null, null, cancellationToken);
 
+    public Task SaveSubmissionIfAllowedAsync(EntryRecord entry, byte[]? expectedToken, SubmissionCommitGuard guard, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(guard);
+        if (expectedToken is not null && expectedToken.Length != 8)
+            throw new InvalidOperationException("The draft has no valid concurrency token. Reload and retry.");
+        return SaveEntryCoreAsync(entry, expectedToken, null, cancellationToken, guard);
+    }
+
     public Task SaveDraftEntryIfUnchangedAsync(EntryRecord entry, byte[] expectedToken, CancellationToken cancellationToken = default)
     {
         if (expectedToken is null || expectedToken.Length != 8)
@@ -1125,13 +1133,68 @@ internal sealed class EfFormsRepository : IFormsRepository
         return SaveEntryCoreAsync(entry, expectedToken?.ToArray(), snapshotEvent, cancellationToken);
     }
 
-    private async Task SaveEntryCoreAsync(EntryRecord entry, byte[]? expectedToken, WorkflowEventRecord? workflowEvent, CancellationToken cancellationToken)
+    private async Task ValidateSubmissionCommitAsync(EntryRecord entry, SubmissionCommitGuard guard, CancellationToken cancellationToken)
     {
-        db.ChangeTracker.Clear();
+        var form = await db.Forms.AsNoTracking().SingleOrDefaultAsync(f => f.Id == entry.FormId && f.ArchivedUtc == null, cancellationToken)
+            ?? throw new InvalidOperationException("Form not found.");
+        var currentVersion = await db.FormVersions.Where(v => v.FormId == entry.FormId)
+            .OrderByDescending(v => v.VersionNumber).Select(v => v.Id).FirstOrDefaultAsync(cancellationToken);
+        if (currentVersion != guard.FormVersionId ||
+            !string.Equals(form.PublicationAccessPasswordHash, guard.PublicationPasswordHash, StringComparison.Ordinal) ||
+            form.PublicationAccessMode != (int)guard.PublicationAccessMode ||
+            form.PublicationRequireCaptcha != guard.PublicationRequireCaptcha)
+            throw new InvalidOperationException("The form changed while you were submitting. Reload and try again.");
+
+        var now = DateTimeOffset.UtcNow;
+        if ((guard.OpenUtc.HasValue && now < guard.OpenUtc.Value) || (form.PublicationOpenUtc.HasValue && now < form.PublicationOpenUtc.Value))
+            throw new InvalidOperationException("This form is not yet open for submissions.");
+        if ((guard.CloseUtc.HasValue && now > guard.CloseUtc.Value) || (form.PublicationCloseUtc.HasValue && now > form.PublicationCloseUtc.Value))
+            throw new InvalidOperationException("This form is closed.");
+
+        var submissions = db.Entries.Where(e => e.FormId == entry.FormId && e.Id != entry.Id && e.Status != (int)EntryStatus.Draft);
+        var max = guard.MaxSubmissions;
+        if (form.PublicationMaxSubmissions is int currentMax)
+            max = max.HasValue ? Math.Min(max.Value, currentMax) : currentMax;
+        if (max is <= 0)
+            throw new InvalidOperationException("Submission limits must be positive.");
+        if (max.HasValue && await submissions.CountAsync(cancellationToken) >= max.Value)
+            throw new InvalidOperationException(string.IsNullOrWhiteSpace(guard.CapReachedMessage) ? "This form has reached its maximum number of submissions." : guard.CapReachedMessage);
+
+        if (guard.MaxSubmissionsPerUser.HasValue || guard.EnforceVersionPolicy)
+        {
+            if (string.IsNullOrWhiteSpace(entry.SubmittedByEmail))
+                throw new InvalidOperationException("An authenticated email is required for this form's submission limits.");
+            var email = entry.SubmittedByEmail.Trim().ToLowerInvariant();
+            var userEntries = submissions.Where(e => e.SubmittedByEmail.Trim().ToLower() == email);
+            if (guard.EnforceVersionPolicy && !guard.AllowResubmitOnNewVersion &&
+                await userEntries.AnyAsync(e => e.FormVersionId != guard.FormVersionId, cancellationToken))
+                throw new InvalidOperationException("You have already submitted an earlier version of this form.");
+            if (guard.AllowResubmitOnNewVersion)
+                userEntries = userEntries.Where(e => e.FormVersionId == guard.FormVersionId);
+            var cutoff = guard.UserWindowTimeUnit switch
+            {
+                "Day" => (DateTimeOffset?)now.AddDays(-1),
+                "Week" => now.AddDays(-7),
+                "Month" => now.AddMonths(-1),
+                _ => null
+            };
+            if (cutoff.HasValue) userEntries = userEntries.Where(e => e.SubmittedUtc >= cutoff.Value);
+            if (guard.MaxSubmissionsPerUser.HasValue && await userEntries.CountAsync(cancellationToken) >= guard.MaxSubmissionsPerUser.Value)
+                throw new InvalidOperationException("You have reached your submission limit for this form.");
+        }
+    }
+
+    private async Task SaveEntryCoreAsync(EntryRecord entry, byte[]? expectedToken, WorkflowEventRecord? workflowEvent, CancellationToken cancellationToken, SubmissionCommitGuard? guard = null)
+    {
         var strategy = db.Database.CreateExecutionStrategy();
         await strategy.ExecuteAsync(async () =>
         {
-            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+            db.ChangeTracker.Clear();
+            await using var transaction = guard is null
+                ? await db.Database.BeginTransactionAsync(cancellationToken)
+                : await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable, cancellationToken);
+            if (guard is not null)
+                await ValidateSubmissionCommitAsync(entry, guard, cancellationToken);
 
             var existing = await db.Entries
                 .Include(e => e.Revisions)
@@ -1364,7 +1427,7 @@ internal sealed class EfFormsRepository : IFormsRepository
                 logger.LogWarning(ex, "Concurrency conflict while saving entry {EntryId}.", entry.Id);
                 throw new InvalidOperationException("The entry was updated by another user. Reload and retry.", ex);
             }
-            catch (DbUpdateException ex)
+            catch (DbUpdateException ex) when (ex.InnerException is not Microsoft.Data.SqlClient.SqlException)
             {
                 logger.LogError(ex, "Database update failed while saving entry {EntryId}.", entry.Id);
                 throw new InvalidOperationException("The entry could not be saved due to a database update failure.", ex);

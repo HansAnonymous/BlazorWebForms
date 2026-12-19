@@ -9,7 +9,7 @@ public sealed partial class FormsApplicationService
     private static void EnforceRetainedWorkflowData(FormDefinition definition, EntryRecord entry, IReadOnlyDictionary<string, string?> incoming,
         IReadOnlyList<SubmittedFileInput>? uploads = null)
     {
-        var fieldIds = definition.Sections.SelectMany(s => s.Fields).Select(f => f.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var fieldIds = definition.EnumerateFields().Select(f => f.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (uploads is not null && uploads.Any(file => !fieldIds.Contains(file.FieldId)))
             throw new InvalidOperationException("Files cannot be uploaded to removed questions.");
         var retainedAnswers = new Dictionary<string, string?>(entry.Answers, StringComparer.OrdinalIgnoreCase);
@@ -29,8 +29,8 @@ public sealed partial class FormsApplicationService
     {
         try
         {
-            var oldFields = previous.Sections.SelectMany(s => s.Fields).ToList();
-            var newFields = current.Sections.SelectMany(s => s.Fields).ToList();
+            var oldFields = previous.EnumerateFields().ToList();
+            var newFields = current.EnumerateFields().ToList();
             if (oldFields.Any(f => string.IsNullOrWhiteSpace(f.Id)) || newFields.Any(f => string.IsNullOrWhiteSpace(f.Id)) ||
                 oldFields.Select(f => f.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count() != oldFields.Count ||
                 newFields.Select(f => f.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count() != newFields.Count)
@@ -61,10 +61,17 @@ public sealed partial class FormsApplicationService
         {
             var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var section in definition.Sections)
-            foreach (var field in section.Fields)
+            foreach (var field in section.EnumerateFields())
             {
                 var node = System.Text.Json.Nodes.JsonNode.Parse(JsonSerializer.Serialize(field))!.AsObject();
-                foreach (var name in new[] { "Label", "Placeholder", "HelpText", "ValidationHint", "LocalizedLabels", "LocalizedPlaceholders", "LocalizedHelpTexts", "LocalizedValidationHints", "Layout", "AutoComplete" }) node.Remove(name);
+                foreach (var name in new[] { "Label", "Placeholder", "HelpText", "ValidationHint", "LocalizedLabels", "LocalizedPlaceholders", "LocalizedHelpTexts", "LocalizedValidationHints", "Layout", "AutoComplete", "IsCollapsible" }) node.Remove(name);
+                if (node["Fields"] is System.Text.Json.Nodes.JsonArray children)
+                {
+                    node["Fields"] = new System.Text.Json.Nodes.JsonArray(children
+                        .OfType<System.Text.Json.Nodes.JsonObject>()
+                        .Select(child => System.Text.Json.Nodes.JsonValue.Create(child["Id"]?.GetValue<string>()))
+                        .ToArray());
+                }
                 static void NormalizeItems(System.Text.Json.Nodes.JsonObject owner, string name, string key)
                 {
                     if (owner[name] is not System.Text.Json.Nodes.JsonArray items) return;

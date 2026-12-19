@@ -79,6 +79,68 @@ var roundTrip = serializer.Deserialize(json);
 Assert(roundTrip.Sections.Count == definition.Sections.Count, "Definition round-trip preserves sections.");
 Assert(roundTrip.SchemaVersion == FormDefinition.CurrentSchemaVersion, "Definition round-trip preserves current schema version.");
 
+var groupedDefinition = new FormDefinition
+{
+    Sections =
+    [
+        new FormSectionDefinition
+        {
+            ShowTitle = false,
+            TitleSize = SectionTitleSize.Large,
+            TitleAlignment = SectionTitleAlignment.Center,
+            Fields =
+            [
+                new FormFieldDefinition
+                {
+                    Id = "details",
+                    Kind = FormFieldKind.Group,
+                    IsCollapsible = true,
+                    Fields =
+                    [
+                        new FormFieldDefinition { Id = "name", HideFromPdf = true },
+                        new FormFieldDefinition
+                        {
+                            Id = "contacts",
+                            Kind = FormFieldKind.Group,
+                            Fields =
+                            [
+                                new FormFieldDefinition { Id = "email" },
+                                new FormFieldDefinition { Id = "instructions", Kind = FormFieldKind.Custom, CustomKind = "information", IsCollapsible = true }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }
+    ]
+};
+var groupedRoundTrip = serializer.Deserialize(serializer.Serialize(groupedDefinition));
+Assert(groupedRoundTrip.EnumerateFields().Select(field => field.Id).SequenceEqual(["details", "name", "contacts", "email", "instructions"]),
+    "Group hierarchy round-trips and enumerates recursively.");
+Assert(groupedRoundTrip.Sections[0].Fields[0].Fields[0].HideFromPdf,
+    "PDF visibility settings round-trip for nested fields.");
+Assert(!groupedRoundTrip.Sections[0].ShowTitle && groupedRoundTrip.Sections[0].TitleSize == SectionTitleSize.Large
+    && groupedRoundTrip.Sections[0].TitleAlignment == SectionTitleAlignment.Center && groupedRoundTrip.Sections[0].Fields[0].IsCollapsible
+    && groupedRoundTrip.Sections[0].Fields[0].Fields[1].Fields[1].IsCollapsible,
+    "Section title presentation and group and information collapsing round-trip.");
+var pipedGroup = ResponsePipeHelper.ApplyPiping(groupedRoundTrip, new Dictionary<string, string?>()).Sections[0];
+Assert(!pipedGroup.ShowTitle && pipedGroup.TitleSize == SectionTitleSize.Large
+    && pipedGroup.TitleAlignment == SectionTitleAlignment.Center && pipedGroup.Fields[0].IsCollapsible
+    && pipedGroup.Fields[0].Fields[1].Fields[1].IsCollapsible,
+    "Response piping preserves section title presentation and group and information collapsing.");
+Assert(groupedRoundTrip.Sections[0].EnumeratePdfFields().Select(field => field.Id).SequenceEqual(["details", "contacts", "email", "instructions"]),
+    "PDF traversal includes collapsed groups and omits fields hidden from export.");
+var conditionalGroup = groupedRoundTrip.Sections[0].Fields[0];
+conditionalGroup.VisibilityCondition = "show-details=yes";
+Assert(!VisibilityEvaluationHelper.EnumerateVisibleFields(conditionEvaluator, groupedRoundTrip.Sections[0], new Dictionary<string, string?>()).Any(),
+    "A hidden group gates visibility of all nested fields.");
+Assert(VisibilityEvaluationHelper.EnumerateVisibleFields(conditionEvaluator, groupedRoundTrip.Sections[0], new Dictionary<string, string?> { ["show-details"] = "yes" })
+    .Select(field => field.Id).Contains("email"), "A visible group exposes visible nested fields.");
+var hiddenGroup = groupedRoundTrip.Sections[0].Fields[0];
+hiddenGroup.HideFromPdf = true;
+Assert(!hiddenGroup.EnumerateFields().Any(field => groupedRoundTrip.Sections[0].EnumeratePdfFields().Contains(field)),
+    "Hiding a group omits all of its descendants from PDF traversal.");
+
 var legacyJson = """
 {
   "title": "Legacy",
@@ -88,6 +150,10 @@ var legacyJson = """
 """;
 var legacyDefinition = serializer.Deserialize(legacyJson);
 Assert(legacyDefinition.SchemaVersion == FormDefinition.CurrentSchemaVersion, "Legacy definitions are upgraded on read.");
+var legacyPresentation = serializer.Deserialize("{\"schemaVersion\":7,\"sections\":[{\"fields\":[{\"kind\":0}]}]}").Sections[0];
+Assert(legacyPresentation.ShowTitle && legacyPresentation.TitleSize == SectionTitleSize.Default
+    && legacyPresentation.TitleAlignment == SectionTitleAlignment.Left && !legacyPresentation.Fields[0].IsCollapsible,
+    "Legacy definitions retain visible default-sized left-aligned titles and non-collapsible fields.");
 
 var unsupportedSchemaBlocked = false;
 try
@@ -1704,6 +1770,14 @@ internal sealed class FakeRepository : IFormsRepository
             entries[entry.Id] = Copy(entry);
         }
         return Task.CompletedTask;
+    }
+
+    public SubmissionCommitGuard? LastSubmissionGuard { get; private set; }
+
+    public Task SaveSubmissionIfAllowedAsync(EntryRecord entry, byte[]? expectedToken, SubmissionCommitGuard guard, CancellationToken cancellationToken = default)
+    {
+        LastSubmissionGuard = guard;
+        return expectedToken is null ? SaveEntryAsync(entry, cancellationToken) : SaveDraftEntryIfUnchangedAsync(entry, expectedToken, cancellationToken);
     }
 
     public async Task SaveDraftEntryIfUnchangedAsync(EntryRecord entry, byte[] expectedToken, CancellationToken cancellationToken = default)

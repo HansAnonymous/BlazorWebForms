@@ -5,12 +5,17 @@ public sealed class DashboardViewModel
     public required IReadOnlyList<FormAggregate> Forms { get; init; }
     public required IReadOnlyList<EntryRecord> RecentEntries { get; init; }
     public required UserProfile CurrentUser { get; init; }
+    public IReadOnlyDictionary<Guid, FormAccessCapabilities> Capabilities { get; init; } = new Dictionary<Guid, FormAccessCapabilities>();
 }
+
+public sealed record FormAccessCapabilities(bool CanManage, bool CanEdit, bool CanViewBuilder, bool CanViewSubmissions);
 
 public sealed class BuilderState
 {
     public required FormAggregate Form { get; init; }
     public required bool CanManage { get; init; }
+    public bool CanEdit { get; init; }
+    public bool CanViewSubmissions { get; init; }
 }
 
 public sealed class PublishedFormViewModel
@@ -19,11 +24,21 @@ public sealed class PublishedFormViewModel
     public required FormVersionRecord Version { get; init; }
     public required FormDefinition Definition { get; init; }
     public required bool CanSubmit { get; init; }
+    public bool RequiresPassword { get; init; }
+    public FormAccessCapabilities? Capabilities { get; init; }
     /// <summary>When false the form is not currently accepting submissions and <see cref="AccessBlockReason"/> explains why.</summary>
     public bool IsAcceptingSubmissions { get; init; } = true;
     /// <summary>Human-readable reason why submissions are currently blocked (scheduling, cap reached, etc.).</summary>
     public string? AccessBlockReason { get; init; }
 }
+
+public sealed class SubmissionEligibilitySnapshot
+{
+    public int TotalSubmissions { get; init; }
+    public IReadOnlyList<SubmissionHistoryItem> UserSubmissions { get; init; } = [];
+}
+
+public sealed record SubmissionHistoryItem(Guid FormVersionId, DateTimeOffset SubmittedUtc);
 
 public sealed class EntryDetailViewModel
 {
@@ -73,6 +88,8 @@ public sealed class SubmitEntryRequest
     public string? CaptchaToken { get; set; }
     /// <summary>Plain-text access password. Required when <see cref="FormPublication.AccessPasswordHash"/> is set.</summary>
     public string? AccessPassword { get; set; }
+    /// <summary>Value of the optional hidden honeypot field.</summary>
+    public string? Honeypot { get; set; }
     /// <summary>UTC timestamp when the submitter first started filling in the form. Used for completion-time analytics.</summary>
     public DateTimeOffset? StartedUtc { get; set; }
 }
