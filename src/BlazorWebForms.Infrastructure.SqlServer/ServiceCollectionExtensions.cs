@@ -36,6 +36,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<IFormsRepository, EfFormsRepository>();
 
         services.TryAddSingleton<IFileStorage, LocalFileStorage>();
+        services.TryAddSingleton<IUnpublishedUploadStore, LocalUnpublishedUploadStore>();
         services.TryAddSingleton<DryRunEmailIntegration>();
         services.TryAddSingleton<SmtpEmailIntegration>();
         services.TryAddSingleton<SendGridEmailIntegration>();

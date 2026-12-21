@@ -17,8 +17,18 @@ public interface IConditionEvaluator
 public interface IFileStorage
 {
     Task<StoredFile> SaveAsync(FileUploadRequest request, CancellationToken cancellationToken = default);
+    /// <summary>Stores an upload without taking ownership of the stream. Implementations must enforce size limits while reading and remove partial files on failure.</summary>
+    Task<StoredFile> SaveStreamAsync(FileUploadRequest request, Stream content, CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("Streaming uploads are not supported by this file storage implementation.");
     Task<Stream> OpenReadAsync(string relativePath, CancellationToken cancellationToken = default);
     Task DeleteAsync(string relativePath, CancellationToken cancellationToken = default);
+}
+
+/// <summary>Completes a streaming upload before its metadata is exposed to the caller.</summary>
+public interface IUnpublishedUploadStore
+{
+    /// <remarks>The callback must not receive upload metadata. Deletion is permitted only for an exclusively owned new file when it returns false; otherwise retain the file. A true result transfers the metadata and irrevocably forbids cleanup by this operation.</remarks>
+    Task<StoredFile?> SaveIfCurrentAsync(IFileStorage storage, FileUploadRequest request, Stream content, Func<bool> isCurrent, CancellationToken cancellationToken = default);
 }
 
 public interface IPdfExporter
@@ -106,6 +116,9 @@ public interface IPdfIntegration
 public interface IAntiAbuseGuard
 {
     Task CheckUploadAllowedAsync(UserProfile user, FileUploadRequest request, CancellationToken cancellationToken = default);
+    /// <summary>Checks metadata for an upload supplied separately as a stream. Content is empty; guards requiring content inspection must reject streaming unless they enforce it elsewhere.</summary>
+    Task CheckStreamingUploadAllowedAsync(UserProfile user, FileUploadRequest request, CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("Streaming uploads are not supported by this anti-abuse guard.");
     Task CheckOutboundNotificationAllowedAsync(string channel, string recipient, CancellationToken cancellationToken = default);
 }
 
@@ -154,6 +167,7 @@ public interface IFormsRepository
     Task DeleteFormAsync(Guid formId, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<StoredFile>> GetStoredFilesAsync(Guid formId, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<EntryRecord>> GetEntriesAsync(Guid? formId, string? search, CancellationToken cancellationToken = default);
+    /// <summary>Applies filters, then orders by submitted time descending and ID ascending before applying offset and limit.</summary>
     Task<IReadOnlyList<EntryRecord>> QueryEntriesAsync(EntryQueryOptions options, CancellationToken cancellationToken = default);
     Task<EntryRecord?> GetEntryAsync(Guid entryId, CancellationToken cancellationToken = default);
     Task<EntryRecord?> GetDraftEntryAsync(Guid formId, string submittedByEmail, CancellationToken cancellationToken = default);
@@ -167,6 +181,7 @@ public interface IFormsRepository
     /// <summary>Saves an entry and an immutable workflow event in the same transaction. An expected token enforces draft concurrency.</summary>
     Task SaveEntryAndEnqueueWorkflowEventAsync(EntryRecord entry, WorkflowEventRecord workflowEvent, byte[]? expectedToken = null, CancellationToken cancellationToken = default) =>
         throw new NotSupportedException("This repository does not support transactional workflow events.");
+    /// <summary>Returns files attached to old drafts. Despite the historical name, these files are not proven orphaned or safe to delete.</summary>
     Task<IReadOnlyList<EntryFileRecord>> GetOrphanedFilesAsync(DateTimeOffset olderThanUtc, CancellationToken cancellationToken = default);
     Task<int> DeleteDraftEntriesOlderThanAsync(DateTimeOffset olderThanUtc, CancellationToken cancellationToken = default);
 

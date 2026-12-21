@@ -101,6 +101,7 @@ internal static class WorkflowConversationRegressionTests
         Check(!viewerState.CanEdit && !viewerState.CanManage && viewerState.Form.Webhooks.Count == 0 && !viewerState.Form.DraftDefinition.Metadata["form.settings"].Contains("secret"), "Read-only builder redacts management secrets.");
         await Throws(() => app.SaveDraftAsync(new SaveDraftRequest { FormId = form.Id }), "Builder viewer cannot save a draft.");
         Check(!(await app.SearchEntriesAsync(form.Id, null)).Any(), "Builder viewer cannot view submissions.");
+        await Throws(() => app.GetResponseFieldsAsync(form.Id), "Builder viewer cannot access response column metadata.");
         users.Set("editor@example.test", editor);
         var editorState = await app.GetBuilderStateAsync(form.Id);
         Check(editorState.CanEdit && !editorState.CanManage, "Editor can edit but cannot manage sharing.");
@@ -110,6 +111,9 @@ internal static class WorkflowConversationRegressionTests
         await Throws(() => app.PublishAsync(form.Id), "Editor cannot publish.");
         users.Set("submissions@example.test", submissionsViewer);
         Check((await app.SearchEntriesAsync(form.Id, null)).Any(e => e.Id == draft.Id), "Submissions viewer can list entries.");
+        var responseFields = await app.GetResponseFieldsAsync(form.Id);
+        Check(responseFields.Select(field => field.Id).SequenceEqual(await app.GetResponseFieldIdsAsync(form.Id)) &&
+            responseFields.All(field => field.Label is not null), "Submissions viewers receive only labeled response field identifiers.");
         var submissionsDetail = await app.GetEntryDetailAsync(draft.Id);
         Check(submissionsDetail!.Form.Permissions.Count == 0 && submissionsDetail.Form.Webhooks.Count == 0 && submissionsDetail.Form.Versions.Count == 0, "Submission details do not expose form management data.");
         await Throws(() => app.ReviseEntryAsync(draft.Id, new Dictionary<string, string?>()), "Submissions viewer cannot revise another user's response.");

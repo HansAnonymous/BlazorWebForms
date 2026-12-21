@@ -612,7 +612,7 @@ public async Task<EntryFileStream> OpenEntryFileAsync(
 #### `CleanupStaleDraftFilesAsync(TimeSpan draftAgeThreshold)`
 
 ```csharp
-public async Task<DraftCleanupResult> CleanupStaleDraftFilesAsync(
+public async Task<FileCleanupResult> CleanupStaleDraftFilesAsync(
 	TimeSpan draftAgeThreshold,
 	CancellationToken cancellationToken = default)
 ```
@@ -620,15 +620,15 @@ public async Task<DraftCleanupResult> CleanupStaleDraftFilesAsync(
 **Parameters**:
 - `draftAgeThreshold` — Delete drafts older than this duration
 
-**Returns**: `DraftCleanupResult` with counts of deleted entries and files.
+**Returns**: `FileCleanupResult` with the count of deleted entries; `DeletedFiles` is always zero.
 
 **Side effects**:
-- Finds all draft entries (status `Draft`) older than the threshold
-- Deletes each draft entry
-- Deletes orphaned files via `IFileStorage.DeleteAsync()`
-- Records telemetry
+- Deletes eligible draft entries (status `Draft`) older than the threshold
+- Retains attachment bytes, which may be referenced by an in-flight operation
 
-**Recommended frequency**: Daily or weekly via scheduled job. See `DraftCleanupService` in `Infrastructure.SqlServer` for background service implementation.
+A reference snapshot or age alone is not sufficient for safe orphan reclamation. Form deletion likewise retains attachment bytes. Hosts must monitor storage and establish shared, durable coordination with every reference-creating operation before reclaiming files.
+
+**Recommended frequency**: Daily or weekly via a host-scheduled job. `DraftCleanupService` in `Infrastructure.SqlServer` is scoped and does not schedule itself.
 
 ---
 

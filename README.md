@@ -175,7 +175,7 @@ var entry = await formsService.SubmitEntryAsync(formId, new SubmitEntryRequest
 - **Text PDF export**: Structured entry export with configurable row/size limits
 - **Email strategies**: `DryRun` (default), `Smtp`, `SendGrid`, `Graph` (Microsoft 365)
 - **Anti-abuse guards**: Per-minute upload and notification rate limits
-- **Draft cleanup**: Background removal of stale drafts and orphaned files (configurable retention)
+- **Draft cleanup**: Opt-in scheduled removal of stale draft records (configurable retention); attachment bytes are retained
 - **Operational telemetry**: Upload/PDF/email counters via `IOperationalTelemetry`
 
 ### Extensibility

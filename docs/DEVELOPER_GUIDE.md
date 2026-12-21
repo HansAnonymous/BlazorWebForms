@@ -685,7 +685,7 @@ var branding = new BrandingDefinition
 | `StoreFileAsync(FileUploadRequest)` | Validates and persists a file to storage. Returns `StoredFile`. |
 | `StoreFileAsync(FileUploadInput)` | Overload that accepts a `FileUploadInput` (field id + request). |
 | `OpenEntryFileAsync(Guid entryId, Guid fileId)` | Opens a file stream for download. Enforces access control. |
-| `CleanupStaleDraftFilesAsync(TimeSpan draftAgeThreshold)` | Deletes draft entries and their orphaned files older than the threshold. |
+| `CleanupStaleDraftFilesAsync(TimeSpan draftAgeThreshold)` | Deletes eligible draft entries but retains attachment bytes. |
 
 ### PDF
 
@@ -838,7 +838,7 @@ Configure the signing secret in production:
 
 ### Draft cleanup
 
-Orphaned draft files are removed by `CleanupStaleDraftFilesAsync`:
+`CleanupStaleDraftFilesAsync` removes eligible stale draft records but does not delete attachment bytes:
 
 ```csharp
 var result = await formsService.CleanupStaleDraftFilesAsync(
@@ -847,7 +847,13 @@ var result = await formsService.CleanupStaleDraftFilesAsync(
 Console.WriteLine($"Deleted {result.DeletedDraftEntries} entries, {result.DeletedFiles} files");
 ```
 
-Call this from a background service or scheduled job. The SQL registration also provides `DraftCleanupService` (scoped) which respects `EnableDraftCleanup` and `DraftRetentionPeriod` from options.
+`DeletedFiles` is zero. Form deletion also retains attachment bytes. A file with no current database reference may still be held by an in-flight upload, draft, or submission; a reference snapshot or age threshold alone cannot prove it is safe to delete. Safe reclamation requires a shared durable upload/lease lifecycle and atomic coordination with all reference-creating operations and storage users. Monitor storage capacity; do not delete files based only on age or a reference snapshot.
+
+No durable reclamation protocol or tracking migration is currently implemented. A future implementation must register owned uploads before exposure, fence and expire in-flight leases, and serialize reference creation and deletion across every repository save path and SQL instance. It must handle process crashes and retries between database and storage operations, prevent stale clients and mixed-version deployments from reviving a reclaimed path, and account for custom storage providers and external storage users. Existing files cannot safely be assumed owned by such a protocol; leave legacy and untracked files intact. Deploying a tracking table or using a database reference snapshot alone does not provide these guarantees.
+
+Separately, SQL infrastructure provides an opt-in `EnableUnpublishedUploadReclamation` option (default `false`) for `StoreFileStreamIfCurrentAsync`. It removes only the local provider's just-created file if the metadata-free synchronous callback returns false before metadata is returned. The local provider chooses a random path and creates it exclusively; that alone does not prove a pre-existing reference is absent. The host must ensure no generated path has an existing reference, including dangling database and in-flight references, that the storage root is private to cooperating instances, and that no external process or user can observe, reference, replace, rename, or link newly created files. Do not opt in if these guarantees cannot be enforced. Other storage implementations retain their files regardless of the callback; a callback exception also retains the file. Once the callback accepts, metadata can escape and this operation never deletes the file, including on later cancellation. Deletion errors surface, and crashes can leave files behind. This is not a durable lease or orphan sweep; ordinary upload APIs, legacy files, saved references, and previously exposed uploads are unaffected. Hosts replacing the opt-in `IUnpublishedUploadStore` must preserve the same ownership and non-disclosure guarantees.
+
+Call cleanup from a background service or scheduled job. The SQL registration also provides `DraftCleanupService` (scoped) which respects `EnableDraftCleanup` and `DraftRetentionPeriod` from options. Neither method schedules itself.
 
 ---
 

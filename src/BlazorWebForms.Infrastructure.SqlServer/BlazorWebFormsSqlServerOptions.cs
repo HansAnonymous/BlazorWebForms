@@ -6,6 +6,8 @@ public sealed class BlazorWebFormsSqlServerOptions
     public string StorageRoot { get; set; } = Path.Combine(AppContext.BaseDirectory, "App_Data", "uploads");
     public string SchemaName { get; set; } = "bwf";
     public bool EnableLocalFileStorage { get; set; } = true;
+    /// <summary>Opt in only when new paths cannot have existing references and the upload root is private to cooperating instances, with no external observation or modification of newly created files.</summary>
+    public bool EnableUnpublishedUploadReclamation { get; set; }
     public long DefaultMaxUploadBytes { get; set; } = 10 * 1024 * 1024;
     public int DefaultMaxFilesPerField { get; set; } = 1;
     public bool EnableDraftCleanup { get; set; } = true;

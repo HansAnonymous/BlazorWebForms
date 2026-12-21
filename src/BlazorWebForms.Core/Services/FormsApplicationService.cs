@@ -30,7 +30,8 @@ public sealed partial class FormsApplicationService(
     ILogger<FormsApplicationService> logger,
     IEnumerable<IEntryFinalizationHandler>? finalizationHandlers = null,
     WorkflowActionDispatcher? workflowActionDispatcher = null,
-    IManagementApproverResolver? managementApproverResolver = null)
+    IManagementApproverResolver? managementApproverResolver = null,
+    IUnpublishedUploadStore? unpublishedUploadStore = null)
 {
     private const int DefaultAdminEntryPageSize = 100;
 
@@ -56,7 +57,13 @@ public sealed partial class FormsApplicationService(
         logger.LogInformation("Forms seed completed.");
     }
 
-    public async Task<DashboardViewModel> GetDashboardAsync(CancellationToken cancellationToken = default)
+    public Task<DashboardViewModel> GetDashboardAsync(CancellationToken cancellationToken = default)
+        => GetDashboardAsync(includeRecentEntries: true, cancellationToken);
+
+    public Task<DashboardViewModel> GetFormCatalogAsync(CancellationToken cancellationToken = default)
+        => GetDashboardAsync(includeRecentEntries: false, cancellationToken);
+
+    private async Task<DashboardViewModel> GetDashboardAsync(bool includeRecentEntries, CancellationToken cancellationToken)
     {
         var user = currentUserContext.GetCurrentUser();
         var forms = await repository.GetFormsAsync(cancellationToken);
@@ -65,7 +72,9 @@ public sealed partial class FormsApplicationService(
             permissionEvaluator.CanViewBuilder(form, user), permissionEvaluator.CanViewSubmissions(form, user)));
         var visibleForms = forms.Where(form => capabilities[form.Id].CanViewBuilder || capabilities[form.Id].CanViewSubmissions ||
             (form.Versions.Count > 0 && permissionEvaluator.CanSubmitForm(form, user)));
-        var entries = await repository.QueryEntriesAsync(new EntryQueryOptions { Limit = 10 }, cancellationToken);
+        var entries = includeRecentEntries
+            ? await repository.QueryEntriesAsync(new EntryQueryOptions { Limit = 10 }, cancellationToken)
+            : [];
         var formsById = forms.ToDictionary(form => form.Id);
 
         return new DashboardViewModel
@@ -475,23 +484,8 @@ public sealed partial class FormsApplicationService(
             throw new InvalidOperationException("Current user cannot delete this form.");
         }
 
-        var storedFiles = await repository.GetStoredFilesAsync(formId, cancellationToken);
+        // A stored path may also be held by an in-flight draft or submission.
         await repository.DeleteFormAsync(formId, cancellationToken);
-
-        foreach (var relativePath in storedFiles
-            .Select(file => file.RelativePath)
-            .Where(path => !string.IsNullOrWhiteSpace(path))
-            .Distinct(StringComparer.OrdinalIgnoreCase))
-        {
-            try
-            {
-                await fileStorage.DeleteAsync(relativePath, cancellationToken);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
-            {
-                logger.LogWarning(ex, "Failed to delete stored file {RelativePath} for deleted form {FormId}.", relativePath, formId);
-            }
-        }
 
         metadataCache.InvalidateForms();
         logger.LogInformation("Form deleted for FormId {FormId} by UserId {UserId}.", formId, user.UserId);
@@ -1732,13 +1726,18 @@ public sealed partial class FormsApplicationService(
     }
 
     public async Task<IReadOnlyList<string>> GetResponseFieldIdsAsync(Guid formId, CancellationToken cancellationToken = default)
+        => (await GetResponseFieldsAsync(formId, cancellationToken)).Select(field => field.Id).ToList();
+
+    public async Task<IReadOnlyList<ResponseFieldInfo>> GetResponseFieldsAsync(Guid formId, CancellationToken cancellationToken = default)
     {
         var form = await repository.GetFormAsync(formId, cancellationToken)
             ?? throw new InvalidOperationException("Form not found.");
         if (!permissionEvaluator.CanViewSubmissions(form, currentUserContext.GetCurrentUser()))
             throw new InvalidOperationException("Current user cannot view submissions for this form.");
-        return form.DraftDefinition.EnumerateFields().Select(field => field.Id)
-            .Where(id => !string.IsNullOrWhiteSpace(id)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        return form.DraftDefinition.EnumerateFields()
+            .Where(field => !string.IsNullOrWhiteSpace(field.Id))
+            .DistinctBy(field => field.Id, StringComparer.OrdinalIgnoreCase)
+            .Select(field => new ResponseFieldInfo(field.Id, field.Label ?? string.Empty)).ToList();
     }
 
     public async Task<SubmissionEligibilitySnapshot> GetSubmissionEligibilityAsync(Guid formId, CancellationToken cancellationToken = default)
@@ -1771,6 +1770,41 @@ public sealed partial class FormsApplicationService(
     {
         var entries = await repository.QueryEntriesAsync(NormalizeQueryOptions(options), cancellationToken);
         return await FilterVisibleEntriesAsync(entries, cancellationToken);
+    }
+
+    public async Task<VisibleEntryPage> GetVisibleEntryPageAsync(Guid? formId, string? search, int offset, int pageSize, CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(offset);
+        if (pageSize is < 1 or > 100) throw new ArgumentOutOfRangeException(nameof(pageSize));
+
+        var user = currentUserContext.GetCurrentUser();
+        if (!user.IsAuthenticated) return new VisibleEntryPage([], null);
+
+        var forms = new Dictionary<Guid, FormAggregate?>();
+        var visible = new List<EntryRecord>(pageSize);
+        const int batchSize = 100;
+        while (true)
+        {
+            var batch = await repository.QueryEntriesAsync(new EntryQueryOptions
+            {
+                FormId = formId, Search = search, Offset = offset, Limit = batchSize
+            }, cancellationToken);
+            foreach (var entry in batch)
+            {
+                if (!forms.TryGetValue(entry.FormId, out var form))
+                {
+                    form = await repository.GetFormAsync(entry.FormId, cancellationToken);
+                    forms.Add(entry.FormId, form);
+                }
+                if (form is not null && permissionEvaluator.CanViewEntry(form, entry, user))
+                {
+                    if (visible.Count == pageSize) return new VisibleEntryPage(visible, offset);
+                    visible.Add(ProtectConversation(entry));
+                }
+                offset = checked(offset + 1);
+            }
+            if (batch.Count < batchSize) return new VisibleEntryPage(visible, null);
+        }
     }
 
     private async Task<IReadOnlyList<EntryRecord>> FilterVisibleEntriesAsync(IReadOnlyList<EntryRecord> entries, CancellationToken cancellationToken)
@@ -1871,10 +1905,51 @@ public sealed partial class FormsApplicationService(
         }
     }
 
-    public async Task<StoredFile> StoreFileAsync(FileUploadInput input, CancellationToken cancellationToken = default)
+    public async Task<StoredFile> StoreFileStreamAsync(FileUploadRequest request, Stream content, CancellationToken cancellationToken = default)
     {
-        return await fileStorage.SaveAsync(input.Request, cancellationToken);
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(content);
+        if (request.Content.Length != 0) throw new ArgumentException("Streaming uploads must not include byte-array content.", nameof(request));
+        try
+        {
+            await antiAbuseGuard.CheckStreamingUploadAllowedAsync(currentUserContext.GetCurrentUser(), request, cancellationToken);
+            var stored = await fileStorage.SaveStreamAsync(request, content, cancellationToken);
+            telemetry.TrackUpload("forms-service", stored.Length, success: true);
+            return stored;
+        }
+        catch
+        {
+            telemetry.TrackUpload("forms-service", 0, success: false);
+            telemetry.TrackFailure("forms", "upload", "store-file-failed");
+            throw;
+        }
     }
+
+    public async Task<StoredFile?> StoreFileStreamIfCurrentAsync(FileUploadRequest request, Stream content, Func<bool> isCurrent, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(content);
+        ArgumentNullException.ThrowIfNull(isCurrent);
+        if (request.Content.Length != 0) throw new ArgumentException("Streaming uploads must not include byte-array content.", nameof(request));
+        try
+        {
+            await antiAbuseGuard.CheckStreamingUploadAllowedAsync(currentUserContext.GetCurrentUser(), request, cancellationToken);
+            var stored = unpublishedUploadStore is null
+                ? await fileStorage.SaveStreamAsync(request, content, cancellationToken)
+                : await unpublishedUploadStore.SaveIfCurrentAsync(fileStorage, request, content, isCurrent, cancellationToken);
+            telemetry.TrackUpload("forms-service", stored?.Length ?? 0, success: stored is not null);
+            return stored;
+        }
+        catch
+        {
+            telemetry.TrackUpload("forms-service", 0, success: false);
+            telemetry.TrackFailure("forms", "upload", "store-file-failed");
+            throw;
+        }
+    }
+
+    public Task<StoredFile> StoreFileAsync(FileUploadInput input, CancellationToken cancellationToken = default)
+        => StoreFileAsync(input.Request, cancellationToken);
 
     public async Task<EntryFileDownload> OpenEntryFileAsync(Guid entryId, Guid fileId, CancellationToken cancellationToken = default)
     {
@@ -1909,31 +1984,17 @@ public sealed partial class FormsApplicationService(
         }
 
         var cutoffUtc = DateTimeOffset.UtcNow.Subtract(draftAgeThreshold);
-        var orphanedFiles = await repository.GetOrphanedFilesAsync(cutoffUtc, cancellationToken);
-        var deletedFiles = 0;
-
-        foreach (var orphanedFile in orphanedFiles)
-        {
-            try
-            {
-                await fileStorage.DeleteAsync(orphanedFile.RelativePath, cancellationToken);
-                deletedFiles++;
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                telemetry.TrackFailure("cleanup", "file-delete", ex.GetType().Name);
-            }
-        }
-
+        // Draft file references can be concurrently reused; age alone does not make the bytes orphaned.
         var deletedDraftEntries = await repository.DeleteDraftEntriesOlderThanAsync(cutoffUtc, cancellationToken);
-        if (deletedDraftEntries > 0 || deletedFiles > 0)
+        if (deletedDraftEntries > 0)
         {
             metadataCache.InvalidateForms();
+            logger.LogWarning("Removed {DeletedDraftEntries} stale drafts; any attachment files remain in storage.", deletedDraftEntries);
         }
         return new FileCleanupResult
         {
             DeletedDraftEntries = deletedDraftEntries,
-            DeletedFiles = deletedFiles
+            DeletedFiles = 0
         };
     }
 

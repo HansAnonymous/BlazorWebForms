@@ -8,21 +8,22 @@ internal sealed class LocalFileStorage(BlazorWebFormsSqlServerOptions options) :
 {
     public async Task<StoredFile> SaveAsync(FileUploadRequest request, CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(request);
+        await using var content = new MemoryStream(request.Content, writable: false);
+        return await SaveStreamAsync(request, content, cancellationToken);
+    }
+
+    public async Task<StoredFile> SaveStreamAsync(FileUploadRequest request, Stream content, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(content);
+        if (!content.CanRead) throw new ArgumentException("Upload stream must be readable.", nameof(content));
         if (!options.EnableLocalFileStorage)
         {
             throw new InvalidOperationException("Local file storage is disabled in current environment.");
         }
 
-        if (request.Content.LongLength <= 0)
-        {
-            throw new InvalidOperationException("Uploaded file content is empty.");
-        }
-
         var maxAllowedBytes = ResolveMaxAllowedBytes(request.MaxAllowedBytes);
-        if (request.Content.LongLength > maxAllowedBytes)
-        {
-            throw new InvalidOperationException($"Uploaded file exceeds configured limit of {maxAllowedBytes} bytes.");
-        }
 
         var storageRoot = Path.GetFullPath(options.StorageRoot);
         Directory.CreateDirectory(storageRoot);
@@ -50,19 +51,49 @@ internal sealed class LocalFileStorage(BlazorWebFormsSqlServerOptions options) :
         var dateFolder = DateOnly.FromDateTime(DateTime.UtcNow).ToString("yyyyMMdd");
         var storageName = $"{Guid.NewGuid():N}{safeExtension}";
 
-        var stored = new StoredFile
-        {
-            FileName = safeOriginalName,
-            ContentType = contentType,
-            Length = request.Content.LongLength,
-            RelativePath = Path.Combine(dateFolder, storageName),
-            Sha256 = ComputeSha256Hex(request.Content)
-        };
-
-        var fullPath = ResolvePathUnderRoot(storageRoot, stored.RelativePath);
+        var relativePath = Path.Combine(dateFolder, storageName);
+        var fullPath = ResolvePathUnderRoot(storageRoot, relativePath);
         Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
-        await File.WriteAllBytesAsync(fullPath, request.Content, cancellationToken);
-        return stored;
+        var created = false;
+        try
+        {
+            await using var output = new FileStream(fullPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024, useAsync: true);
+            created = true;
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            var buffer = new byte[64 * 1024];
+            long length = 0;
+            int read;
+            while ((read = await content.ReadAsync(buffer, 0, buffer.Length, cancellationToken)) != 0)
+            {
+                if (read > maxAllowedBytes - length)
+                    throw new InvalidOperationException($"Uploaded file exceeds configured limit of {maxAllowedBytes} bytes.");
+                await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                hash.AppendData(buffer, 0, read);
+                length += read;
+            }
+            if (length == 0) throw new InvalidOperationException("Uploaded file content is empty.");
+            await output.FlushAsync(cancellationToken);
+            return new StoredFile
+            {
+                FileName = safeOriginalName,
+                ContentType = contentType,
+                Length = length,
+                RelativePath = relativePath,
+                Sha256 = Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant()
+            };
+        }
+        catch (Exception ex)
+        {
+            if (created)
+            {
+                try { File.Delete(fullPath); }
+                catch (Exception cleanupException) when (cleanupException is IOException or UnauthorizedAccessException)
+                {
+                    throw new AggregateException("Upload failed and its partial file could not be removed.", ex, cleanupException);
+                }
+            }
+            throw;
+        }
     }
 
     private long ResolveMaxAllowedBytes(long? requestMaxAllowedBytes)

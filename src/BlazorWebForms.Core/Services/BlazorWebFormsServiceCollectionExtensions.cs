@@ -48,6 +48,9 @@ internal sealed class NoOpAntiAbuseGuard : IAntiAbuseGuard
     public Task CheckUploadAllowedAsync(UserProfile user, FileUploadRequest request, CancellationToken cancellationToken = default) =>
         Task.CompletedTask;
 
+    public Task CheckStreamingUploadAllowedAsync(UserProfile user, FileUploadRequest request, CancellationToken cancellationToken = default) =>
+        Task.CompletedTask;
+
     public Task CheckOutboundNotificationAllowedAsync(string channel, string recipient, CancellationToken cancellationToken = default) =>
         Task.CompletedTask;
 }

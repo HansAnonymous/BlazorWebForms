@@ -4,8 +4,9 @@ using BlazorWebForms.Core.Models;
 
 namespace BlazorWebForms.Infrastructure.SqlServer;
 
-internal sealed class DefaultAntiAbuseGuard(BlazorWebFormsSqlServerOptions options) : IAntiAbuseGuard
+internal sealed class DefaultAntiAbuseGuard(BlazorWebFormsSqlServerOptions options, TimeProvider? timeProvider = null) : IAntiAbuseGuard
 {
+    private readonly TimeProvider clock = timeProvider ?? TimeProvider.System;
     private readonly ConcurrentDictionary<string, Queue<DateTimeOffset>> uploadEvents = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, Queue<DateTimeOffset>> outboundEvents = new(StringComparer.OrdinalIgnoreCase);
 
@@ -17,9 +18,12 @@ internal sealed class DefaultAntiAbuseGuard(BlazorWebFormsSqlServerOptions optio
         }
 
         var key = $"upload:{user.UserId}:{user.Email}";
-        EnsureWithinRateLimit(uploadEvents, key, options.MaxUploadsPerMinute, TimeSpan.FromMinutes(1), "Upload quota exceeded.");
+        EnsureWithinRateLimit(uploadEvents, key, options.MaxUploadsPerMinute, TimeSpan.FromMinutes(1), static () => new UploadQuotaExceededException());
         return Task.CompletedTask;
     }
+
+    public Task CheckStreamingUploadAllowedAsync(UserProfile user, FileUploadRequest request, CancellationToken cancellationToken = default) =>
+        CheckUploadAllowedAsync(user, request, cancellationToken);
 
     public Task CheckOutboundNotificationAllowedAsync(string channel, string recipient, CancellationToken cancellationToken = default)
     {
@@ -29,29 +33,29 @@ internal sealed class DefaultAntiAbuseGuard(BlazorWebFormsSqlServerOptions optio
         }
 
         var key = $"notify:{channel}:{recipient}";
-        EnsureWithinRateLimit(outboundEvents, key, options.MaxNotificationsPerMinute, TimeSpan.FromMinutes(1), "Notification quota exceeded.");
+        EnsureWithinRateLimit(outboundEvents, key, options.MaxNotificationsPerMinute, TimeSpan.FromMinutes(1), static () => new InvalidOperationException("Notification quota exceeded."));
         return Task.CompletedTask;
     }
 
-    private static void EnsureWithinRateLimit(
+    private void EnsureWithinRateLimit(
         ConcurrentDictionary<string, Queue<DateTimeOffset>> store,
         string key,
         int limit,
         TimeSpan window,
-        string message)
+        Func<Exception> createException)
     {
-        var now = DateTimeOffset.UtcNow;
         var queue = store.GetOrAdd(key, _ => new Queue<DateTimeOffset>());
         lock (queue)
         {
-            while (queue.Count > 0 && now - queue.Peek() > window)
+            var now = clock.GetUtcNow();
+            while (queue.Count > 0 && now - queue.Peek() >= window)
             {
                 queue.Dequeue();
             }
 
             if (queue.Count >= limit)
             {
-                throw new InvalidOperationException(message);
+                throw createException();
             }
 
             queue.Enqueue(now);

@@ -11,6 +11,12 @@ if (args.Contains("--select"))
     return;
 }
 
+if (args.Contains("--entry-paging"))
+{
+    await EntryPagingRegressionTests.RunAsync();
+    return;
+}
+
 if (args.Contains("--conversation"))
 {
     await WorkflowConversationRegressionTests.RunAsync();
@@ -32,6 +38,7 @@ if (args.Contains("--ordinary-upgrade"))
     return;
 }
 
+await EntryPagingRegressionTests.RunAsync();
 await OrdinaryDraftUpgradeRegressionTests.RunAsync();
 await ManagementApproverRegressionTests.RunAsync();
 await DurationRegressionTests.RunAsync();
@@ -806,7 +813,11 @@ await repository.SaveEntryAsync(staleDraft);
 
 var cleanupResult = await app.CleanupStaleDraftFilesAsync(TimeSpan.FromDays(7));
 Assert(cleanupResult.DeletedDraftEntries >= 1, "Stale draft cleanup removes old draft entries.");
-Assert(cleanupResult.DeletedFiles >= 1, "Stale draft cleanup removes orphaned files.");
+Assert(cleanupResult.DeletedFiles == 0, "Stale draft cleanup does not delete potentially in-use files.");
+await using (var retainedDraftFile = await provider.GetRequiredService<IFileStorage>().OpenReadAsync(staleDraftStoredFile.RelativePath))
+{
+    Assert(retainedDraftFile.Length == staleDraftStoredFile.Length, "Draft attachment bytes remain available after cleanup.");
+}
 
 var exportedPdf = await app.ExportEntryPdfAsync(entry.Id);
 Assert(exportedPdf.ContentType == "application/pdf", "Entry PDF export returns PDF content type.");
@@ -1617,6 +1628,14 @@ Assert(prefillSources.TryGetValue("slot-name", out var slotName) && slotName == 
 Assert(prefillSources.TryGetValue("slot-email", out var slotEmail) && slotEmail == currentUser.Email, "Prefill sources resolve claim emails by caller key.");
 Assert(!prefillSources.ContainsKey("slot-none") && !prefillSources.ContainsKey("slot-unknown"), "Unresolvable prefill sources are omitted.");
 
+var formFilePaths = await repository.GetStoredFilesAsync(form.Id);
+Assert(formFilePaths.Any(file => file.RelativePath == entry.Files[0].RelativePath), "Form deletion test has a persisted attachment.");
+await app.DeleteFormAsync(form.Id);
+await using (var retainedFormFile = await provider.GetRequiredService<IFileStorage>().OpenReadAsync(entry.Files[0].RelativePath))
+{
+    Assert(retainedFormFile.Length > 0, "Form deletion retains bytes that may be referenced by an in-flight operation.");
+}
+
 Console.WriteLine("Core tests passed.");
 
 static void Assert(bool condition, string message)
@@ -1698,7 +1717,11 @@ internal sealed class FakeRepository : IFormsRepository
     public Task ArchiveFormAsync(Guid formId, Guid archivedByUserId, DateTimeOffset archivedUtc, CancellationToken cancellationToken = default) { forms[formId].ArchivedUtc = archivedUtc; forms[formId].ArchivedByUserId = archivedByUserId; return Task.CompletedTask; }
     public Task RestoreFormAsync(Guid formId, CancellationToken cancellationToken = default) { forms[formId].ArchivedUtc = null; forms[formId].ArchivedByUserId = null; return Task.CompletedTask; }
     public Task DeleteFormAsync(Guid formId, CancellationToken cancellationToken = default) { forms.Remove(formId); return Task.CompletedTask; }
-    public Task<IReadOnlyList<StoredFile>> GetStoredFilesAsync(Guid formId, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<StoredFile>>([]);
+    public Task<IReadOnlyList<StoredFile>> GetStoredFilesAsync(Guid formId, CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlyList<StoredFile>>(entries.Values.Where(entry => entry.FormId == formId)
+            .SelectMany(entry => entry.Files)
+            .Select(file => new StoredFile { Id = file.Id, RelativePath = file.RelativePath })
+            .ToList());
 
     public Task<IReadOnlyList<EntryRecord>> GetEntriesAsync(Guid? formId, string? search, CancellationToken cancellationToken = default)
     {
@@ -1732,7 +1755,7 @@ internal sealed class FakeRepository : IFormsRepository
                 x.SearchIndex.Values.Any(v => v.Contains(options.Search, StringComparison.OrdinalIgnoreCase)));
         }
 
-        query = query.OrderByDescending(x => x.SubmittedUtc);
+        query = query.OrderByDescending(x => x.SubmittedUtc).ThenBy(x => x.Id);
 
         if (options.Offset > 0)
         {

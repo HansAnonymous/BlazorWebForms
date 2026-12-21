@@ -924,38 +924,41 @@ internal sealed class EfFormsRepository : IFormsRepository
 
     public async Task DeleteFormAsync(Guid formId, CancellationToken cancellationToken = default)
     {
-        var entryIds = await db.Entries
-            .Where(entry => entry.FormId == formId)
-            .Select(entry => entry.Id)
-            .ToListAsync(cancellationToken);
-
-        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-
-        if (entryIds.Count > 0)
+        var strategy = db.Database.CreateExecutionStrategy();
+        await strategy.ExecuteAsync(async () =>
         {
-            await db.WorkflowConversationMessages.Where(item => entryIds.Contains(item.EntryId)).ExecuteDeleteAsync(cancellationToken);
-            await db.ApprovalAuditEvents.Where(item => entryIds.Contains(item.EntryId)).ExecuteDeleteAsync(cancellationToken);
-            await db.ApprovalSteps.Where(item => entryIds.Contains(item.EntryId)).ExecuteDeleteAsync(cancellationToken);
-            await db.EntryRevisions.Where(item => entryIds.Contains(item.EntryId)).ExecuteDeleteAsync(cancellationToken);
-            await db.EntrySearchIndex.Where(item => entryIds.Contains(item.EntryId)).ExecuteDeleteAsync(cancellationToken);
-            await db.EntryFiles.Where(item => entryIds.Contains(item.EntryId)).ExecuteDeleteAsync(cancellationToken);
-            await db.Entries.Where(entry => entry.FormId == formId).ExecuteDeleteAsync(cancellationToken);
-        }
+            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+            var entryIds = await db.Entries
+                .Where(entry => entry.FormId == formId)
+                .Select(entry => entry.Id)
+                .ToListAsync(cancellationToken);
 
-        await db.FormInvitations.Where(item => item.FormId == formId).ExecuteDeleteAsync(cancellationToken);
-        await db.FormAnalytics.Where(item => item.FormId == formId).ExecuteDeleteAsync(cancellationToken);
-        await db.FormWebhooks.Where(item => item.FormId == formId).ExecuteDeleteAsync(cancellationToken);
-        await db.FormNotifications.Where(item => item.FormId == formId).ExecuteDeleteAsync(cancellationToken);
-        await db.FormPermissions.Where(item => item.FormId == formId).ExecuteDeleteAsync(cancellationToken);
-        await db.FormVersions.Where(item => item.FormId == formId).ExecuteDeleteAsync(cancellationToken);
+            if (entryIds.Count > 0)
+            {
+                await db.WorkflowConversationMessages.Where(item => entryIds.Contains(item.EntryId)).ExecuteDeleteAsync(cancellationToken);
+                await db.ApprovalAuditEvents.Where(item => entryIds.Contains(item.EntryId)).ExecuteDeleteAsync(cancellationToken);
+                await db.ApprovalSteps.Where(item => entryIds.Contains(item.EntryId)).ExecuteDeleteAsync(cancellationToken);
+                await db.EntryRevisions.Where(item => entryIds.Contains(item.EntryId)).ExecuteDeleteAsync(cancellationToken);
+                await db.EntrySearchIndex.Where(item => entryIds.Contains(item.EntryId)).ExecuteDeleteAsync(cancellationToken);
+                await db.EntryFiles.Where(item => entryIds.Contains(item.EntryId)).ExecuteDeleteAsync(cancellationToken);
+                await db.Entries.Where(entry => entry.FormId == formId).ExecuteDeleteAsync(cancellationToken);
+            }
 
-        var deleted = await db.Forms.Where(form => form.Id == formId).ExecuteDeleteAsync(cancellationToken);
-        if (deleted == 0)
-        {
-            throw new InvalidOperationException("Form not found.");
-        }
+            await db.FormInvitations.Where(item => item.FormId == formId).ExecuteDeleteAsync(cancellationToken);
+            await db.FormAnalytics.Where(item => item.FormId == formId).ExecuteDeleteAsync(cancellationToken);
+            await db.FormWebhooks.Where(item => item.FormId == formId).ExecuteDeleteAsync(cancellationToken);
+            await db.FormNotifications.Where(item => item.FormId == formId).ExecuteDeleteAsync(cancellationToken);
+            await db.FormPermissions.Where(item => item.FormId == formId).ExecuteDeleteAsync(cancellationToken);
+            await db.FormVersions.Where(item => item.FormId == formId).ExecuteDeleteAsync(cancellationToken);
 
-        await transaction.CommitAsync(cancellationToken);
+            var deleted = await db.Forms.Where(form => form.Id == formId).ExecuteDeleteAsync(cancellationToken);
+            if (deleted == 0)
+            {
+                throw new InvalidOperationException("Form not found.");
+            }
+
+            await transaction.CommitAsync(cancellationToken);
+        });
     }
 
     public async Task<IReadOnlyList<StoredFile>> GetStoredFilesAsync(Guid formId, CancellationToken cancellationToken = default)
@@ -1029,7 +1032,7 @@ internal sealed class EfFormsRepository : IFormsRepository
                 e.SearchIndexEntries.Any(s => s.Value.Contains(searchTerm)));
         }
 
-        q = q.OrderByDescending(e => e.SubmittedUtc);
+        q = q.OrderByDescending(e => e.SubmittedUtc).ThenBy(e => e.Id);
 
         if (options.Offset > 0)
         {

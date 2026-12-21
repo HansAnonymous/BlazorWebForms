@@ -46,6 +46,30 @@ if (args.Contains("--submission-restrictions"))
     return;
 }
 
+if (args.Contains("--entry-paging"))
+{
+    await EntryPagingRegressionTests.RunAsync();
+    return;
+}
+
+if (args.Contains("--upload-streaming"))
+{
+    await UploadStreamingRegressionTests.RunAsync();
+    return;
+}
+
+if (args.Contains("--attachment-retention"))
+{
+    await AttachmentRetentionRegressionTests.RunAsync();
+    return;
+}
+
+if (args.Contains("--unpublished-upload"))
+{
+    await UnpublishedUploadRegressionTests.RunAsync();
+    return;
+}
+
 var services = new ServiceCollection();
 services.AddBlazorWebFormsCore();
 services.AddBlazorWebFormsSqlServer(options =>
@@ -254,7 +278,7 @@ var newForm = await forms.SaveDraftAsync(new SaveDraftRequest
     Description = "Checks SQL persistence behavior.",
     Slug = $"infra-sql-{Guid.NewGuid():N}",
     AccessMode = FormAccessMode.Public,
-    Definition = DemoFormFactory.CreateDefaultDefinition()
+    Definition = CreateSqlTestDefinition()
 });
 
 var version1 = await forms.PublishAsync(newForm.Id);
@@ -336,7 +360,7 @@ Assert(reminderDetail!.Entry.ApprovalAuditTrail.Any(a => a.Action == ApprovalAud
 var approved = await forms.ApproveStepAsync(submitted.Id, revised.ApprovalSteps[0].Id, "Manager Sign");
 Assert(approved.Status == EntryStatus.Approved, "Approval progression updates status.");
 
-var version2Definition = DemoFormFactory.CreateDefaultDefinition();
+var version2Definition = CreateSqlTestDefinition();
 version2Definition.Sections[0].Title = "Changed title after submission";
 await forms.SaveDraftAsync(new SaveDraftRequest
 {
@@ -381,8 +405,8 @@ await repository.SaveEntryAsync(staleDraft);
 
 var cleanup = await forms.CleanupStaleDraftFilesAsync(TimeSpan.FromDays(7));
 Assert(cleanup.DeletedDraftEntries >= 1, "Cleanup removes stale draft entries in SQL repository.");
-Assert(cleanup.DeletedFiles >= 1, "Cleanup removes stale draft files from storage in SQL repository.");
-Assert(!File.Exists(Path.Combine(AppContext.BaseDirectory, "test-uploads", staleStored.RelativePath)), "Cleanup deletes stale file bytes from disk.");
+Assert(cleanup.DeletedFiles == 0, "Cleanup does not claim to delete uncoordinated files.");
+Assert(File.Exists(Path.Combine(AppContext.BaseDirectory, "test-uploads", staleStored.RelativePath)), "Cleanup retains draft file bytes that may still be in use.");
 
 var exported = await forms.ExportEntryPdfAsync(submitted.Id);
 Assert(exported.ContentType == "application/pdf", "PDF export returns PDF content type in SQL flow.");
@@ -454,7 +478,7 @@ var perfForm = await forms.SaveDraftAsync(new SaveDraftRequest
     Description = "Performance paging checks.",
     Slug = $"perf-{Guid.NewGuid():N}",
     AccessMode = FormAccessMode.Public,
-    Definition = DemoFormFactory.CreateDefaultDefinition()
+    Definition = CreateSqlTestDefinition()
 });
 await forms.PublishAsync(perfForm.Id);
 
@@ -515,6 +539,18 @@ var acceptedFromRepository = await repository.GetInvitationByTokenAsync(invitati
 Assert(acceptedFromRepository?.Status == InvitationStatus.Accepted, "Accepted invitation status persists in SQL repository.");
 
 Console.WriteLine("Infrastructure tests passed.");
+
+static FormDefinition CreateSqlTestDefinition()
+{
+    var definition = DemoFormFactory.CreateDefaultDefinition();
+    definition.Sections[0].Fields =
+    [
+        new FormFieldDefinition { Id = "employeeName", Label = "Employee name", Searchable = true },
+        new FormFieldDefinition { Id = "destination", Label = "Destination", Searchable = true },
+        new FormFieldDefinition { Id = "receipt", Label = "Receipt", Kind = FormFieldKind.File, MaxFileCount = 2 }
+    ];
+    return definition;
+}
 
 static void Assert(bool condition, string message)
 {

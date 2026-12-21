@@ -10,6 +10,11 @@ public sealed class DashboardViewModel
 
 public sealed record FormAccessCapabilities(bool CanManage, bool CanEdit, bool CanViewBuilder, bool CanViewSubmissions);
 
+/// <summary>Server-side page result. The repository offset can reveal hidden row counts and must not be sent to untrusted clients.</summary>
+public sealed record VisibleEntryPage(IReadOnlyList<EntryRecord> Entries, int? NextOffset);
+
+public sealed record ResponseFieldInfo(string Id, string Label);
+
 public sealed class BuilderState
 {
     public required FormAggregate Form { get; init; }
