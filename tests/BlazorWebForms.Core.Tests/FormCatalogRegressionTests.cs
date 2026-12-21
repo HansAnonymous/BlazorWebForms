@@ -52,6 +52,30 @@ internal static class FormCatalogRegressionTests
 
         editorForm.Permissions.Clear();
         Check(!(await app.GetFormCatalogAsync()).Forms.Any(f => f.Id == editorForm.Id), "Revoking a grant removes the form from the next catalog.");
+
+        var entry = new EntryRecord { FormId = privateForm.Id, SubmittedByEmail = "reader@example.test" };
+        await repository.SaveEntryAsync(entry);
+        var submitterDetail = await app.GetEntryDetailAsync(entry.Id);
+        Check(submitterDetail?.Capabilities is { CanManage: false, CanEdit: false, CanViewBuilder: false, CanViewSubmissions: false, CanOpenPublished: true },
+            "An individual submitter receives no administrative capabilities.");
+        foreach (var role in new[] { FormPermissionRole.Viewer, FormPermissionRole.BuilderViewer, FormPermissionRole.Editor, FormPermissionRole.Manager })
+        {
+            privateForm.Permissions.Clear();
+            privateForm.Permissions.Add(new FormPermissionGrant { UserId = users.Id, Role = role });
+            var capabilities = (await app.GetEntryDetailAsync(entry.Id))?.Capabilities;
+            Check(capabilities is not null &&
+                capabilities.CanManage == (role == FormPermissionRole.Manager) &&
+                capabilities.CanEdit == (role is FormPermissionRole.Editor or FormPermissionRole.Manager) &&
+                capabilities.CanViewBuilder == (role is FormPermissionRole.BuilderViewer or FormPermissionRole.Editor or FormPermissionRole.Manager) &&
+                capabilities.CanViewSubmissions == (role is FormPermissionRole.Viewer or FormPermissionRole.Manager),
+                $"Entry detail reflects the {role} form grant.");
+        }
+        privateForm.Permissions.Clear();
+        Check((await app.GetEntryDetailAsync(entry.Id))?.Capabilities is { CanManage: false, CanViewBuilder: false, CanViewSubmissions: false },
+            "Revoked form grants do not remain in entry detail capabilities.");
+        entry.SubmittedByEmail = "other@example.test";
+        Check(await app.GetEntryDetailAsync(entry.Id) is null, "A user without entry access receives no detail or capabilities.");
+
         users.Authenticated = false;
         var anonymous = await app.GetFormCatalogAsync();
         Check(anonymous.Forms.Count == 1 && anonymous.Forms[0].Id == publicForm.Id,
@@ -80,7 +104,7 @@ internal static class FormCatalogRegressionTests
     {
         public Guid Id { get; } = Guid.NewGuid();
         public bool Authenticated { get; set; } = true;
-        public UserProfile GetCurrentUser() => new() { UserId = Id, IsAuthenticated = Authenticated };
+        public UserProfile GetCurrentUser() => new() { UserId = Id, IsAuthenticated = Authenticated, Email = "reader@example.test" };
     }
 
     private sealed class DenySubmitEvaluator : IPermissionEvaluator

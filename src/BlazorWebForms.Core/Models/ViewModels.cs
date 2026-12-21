@@ -54,6 +54,7 @@ public sealed class EntryDetailViewModel
     public required EntryRecord Entry { get; init; }
     public required FormDefinition Definition { get; init; }
     public required bool CanView { get; init; }
+    public FormAccessCapabilities? Capabilities { get; init; }
     public bool CanReviewConversation { get; init; }
     public string? HistoricalRenderWarning { get; init; }
 }

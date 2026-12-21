@@ -1047,6 +1047,8 @@ var approvedByApprover = await approverApp.ApproveStepAsync(approverFlowEntry.Id
 Assert(approvedByApprover.Status == EntryStatus.Approved, "Approver can approve assigned step.");
 var approverCanViewDetail = await approverApp.GetEntryDetailAsync(approverFlowEntry.Id);
 Assert(approverCanViewDetail is not null && approverCanViewDetail.CanView, "Assigned approver can view entry detail and file metadata.");
+Assert(approverCanViewDetail?.Capabilities is { CanManage: false, CanViewBuilder: false, CanViewSubmissions: false },
+    "An assigned approver does not acquire form administration capabilities.");
 
 services = new ServiceCollection();
 var step1User = new UserProfile

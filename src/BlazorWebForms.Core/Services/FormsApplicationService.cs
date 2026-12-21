@@ -1890,6 +1890,11 @@ public sealed partial class FormsApplicationService(
             Entry = ProtectConversation(entry, CanReviewConversation(form, user)),
             Definition = definition,
             CanView = true,
+            Capabilities = new FormAccessCapabilities(canManage, permissionEvaluator.CanEditForm(form, user),
+                permissionEvaluator.CanViewBuilder(form, user), permissionEvaluator.CanViewSubmissions(form, user))
+            {
+                CanOpenPublished = form.Versions.Count > 0 && !string.IsNullOrWhiteSpace(form.Publication.Slug) && permissionEvaluator.CanSubmitForm(form, user)
+            },
             CanReviewConversation = CanReviewConversation(form, user),
             HistoricalRenderWarning = warning
         };
