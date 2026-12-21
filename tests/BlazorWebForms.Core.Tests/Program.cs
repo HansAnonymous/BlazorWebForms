@@ -17,6 +17,12 @@ if (args.Contains("--entry-paging"))
     return;
 }
 
+if (args.Contains("--catalog"))
+{
+    await FormCatalogRegressionTests.RunAsync();
+    return;
+}
+
 if (args.Contains("--conversation"))
 {
     await WorkflowConversationRegressionTests.RunAsync();
@@ -38,6 +44,7 @@ if (args.Contains("--ordinary-upgrade"))
     return;
 }
 
+await FormCatalogRegressionTests.RunAsync();
 await EntryPagingRegressionTests.RunAsync();
 await OrdinaryDraftUpgradeRegressionTests.RunAsync();
 await ManagementApproverRegressionTests.RunAsync();

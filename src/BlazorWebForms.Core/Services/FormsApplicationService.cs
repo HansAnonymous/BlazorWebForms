@@ -69,9 +69,13 @@ public sealed partial class FormsApplicationService(
         var forms = await repository.GetFormsAsync(cancellationToken);
         var capabilities = forms.ToDictionary(form => form.Id, form => new FormAccessCapabilities(
             permissionEvaluator.CanManageForm(form, user), permissionEvaluator.CanEditForm(form, user),
-            permissionEvaluator.CanViewBuilder(form, user), permissionEvaluator.CanViewSubmissions(form, user)));
-        var visibleForms = forms.Where(form => capabilities[form.Id].CanViewBuilder || capabilities[form.Id].CanViewSubmissions ||
-            (form.Versions.Count > 0 && permissionEvaluator.CanSubmitForm(form, user)));
+            permissionEvaluator.CanViewBuilder(form, user), permissionEvaluator.CanViewSubmissions(form, user))
+        {
+            CanOpenPublished = form.Versions.Count > 0 && !string.IsNullOrWhiteSpace(form.Publication.Slug) && permissionEvaluator.CanSubmitForm(form, user)
+        });
+        var visibleForms = forms.Where(form => capabilities[form.Id].CanManage || capabilities[form.Id].CanEdit ||
+            capabilities[form.Id].CanViewBuilder || capabilities[form.Id].CanViewSubmissions ||
+            (form.Publication.AccessMode == FormAccessMode.Public && capabilities[form.Id].CanOpenPublished)).ToList();
         var entries = includeRecentEntries
             ? await repository.QueryEntriesAsync(new EntryQueryOptions { Limit = 10 }, cancellationToken)
             : [];
@@ -535,15 +539,19 @@ public sealed partial class FormsApplicationService(
 
         var requiresPassword = ReadSubmissionSettings(definition)?.PasswordProtected == true || !string.IsNullOrEmpty(form.Publication.AccessPasswordHash);
         var user = currentUserContext.GetCurrentUser();
+        var canSubmit = permissionEvaluator.CanSubmitForm(form, user);
         RedactAccessPassword(definition);
         var viewModel = new PublishedFormViewModel
         {
             Form = new FormAggregate { Id = form.Id, Name = form.Name, Description = form.Description, Publication = { Slug = form.Publication.Slug, AccessMode = form.Publication.AccessMode } },
             Version = new FormVersionRecord { Id = version.Id, VersionNumber = version.VersionNumber, CreatedUtc = version.CreatedUtc, DefinitionJson = serializer.Serialize(definition) },
             Definition = definition,
-            CanSubmit = permissionEvaluator.CanSubmitForm(form, user),
+            CanSubmit = canSubmit,
             RequiresPassword = requiresPassword,
-            Capabilities = new FormAccessCapabilities(permissionEvaluator.CanManageForm(form, user), permissionEvaluator.CanEditForm(form, user), permissionEvaluator.CanViewBuilder(form, user), permissionEvaluator.CanViewSubmissions(form, user)),
+            Capabilities = new FormAccessCapabilities(permissionEvaluator.CanManageForm(form, user), permissionEvaluator.CanEditForm(form, user), permissionEvaluator.CanViewBuilder(form, user), permissionEvaluator.CanViewSubmissions(form, user))
+            {
+                CanOpenPublished = canSubmit && !string.IsNullOrWhiteSpace(form.Publication.Slug)
+            },
             IsAcceptingSubmissions = blockReason is null,
             AccessBlockReason = blockReason
         };

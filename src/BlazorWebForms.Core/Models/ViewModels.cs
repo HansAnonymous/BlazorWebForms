@@ -8,7 +8,10 @@ public sealed class DashboardViewModel
     public IReadOnlyDictionary<Guid, FormAccessCapabilities> Capabilities { get; init; } = new Dictionary<Guid, FormAccessCapabilities>();
 }
 
-public sealed record FormAccessCapabilities(bool CanManage, bool CanEdit, bool CanViewBuilder, bool CanViewSubmissions);
+public sealed record FormAccessCapabilities(bool CanManage, bool CanEdit, bool CanViewBuilder, bool CanViewSubmissions)
+{
+    public bool CanOpenPublished { get; init; }
+}
 
 /// <summary>Server-side page result. The repository offset can reveal hidden row counts and must not be sent to untrusted clients.</summary>
 public sealed record VisibleEntryPage(IReadOnlyList<EntryRecord> Entries, int? NextOffset);
