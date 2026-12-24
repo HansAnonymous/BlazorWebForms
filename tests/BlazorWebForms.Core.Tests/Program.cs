@@ -350,6 +350,22 @@ foreach (var units in Enumerable.Range(1, 12))
 }
 Assert(FormLayoutResolver.NormalizeWidthHint("twoThirds") == "8", "Legacy hints convert to numeric widths.");
 Assert(FormLayoutResolver.NormalizeWidthHint("13") == "Auto", "Invalid numeric widths fall back to auto.");
+var fillField = new FormFieldDefinition { Layout = new FormFieldLayoutDefinition { WidthHint = " fill " } };
+var halfField = new FormFieldDefinition { Layout = new FormFieldLayoutDefinition { WidthHint = "6" } };
+var fullField = new FormFieldDefinition { Layout = new FormFieldLayoutDefinition { WidthHint = "12" } };
+var layoutSection = new FormSectionDefinition();
+Assert(FormLayoutResolver.NormalizeWidthHint(fillField.Layout.WidthHint) == "Fill", "Fill hint normalizes case and whitespace.");
+Assert(FormLayoutResolver.ResolveFieldWidthHint(fillField) == "Fill", "Fill hint resolves from metadata.");
+var fillJson = System.Text.Json.JsonSerializer.Serialize(fillField);
+Assert(FormLayoutResolver.IsFillWidth(System.Text.Json.JsonSerializer.Deserialize<FormFieldDefinition>(fillJson)!), "Fill hint survives serialization.");
+Assert(FormLayoutResolver.ResolveFieldGridRowWidths([fillField], layoutSection).SequenceEqual([12]), "Fill occupies the entire row when the other field is hidden.");
+Assert(FormLayoutResolver.ResolveFieldGridRowWidths([fillField, halfField], layoutSection).SequenceEqual([6, 6]), "Fill shares the row with a visible half-width field.");
+Assert(FormLayoutResolver.ResolveFieldGridRowWidths([halfField, fillField], layoutSection).SequenceEqual([6, 6]), "Fill works after a fixed-width field.");
+Assert(FormLayoutResolver.ResolveFieldGridRowWidths([fillField, fillField, halfField], layoutSection).SequenceEqual([3, 3, 6]), "Fill fields share remaining row width.");
+Assert(FormLayoutResolver.ResolveFieldGridRowWidths([fillField, fillField, new FormFieldDefinition { Layout = new FormFieldLayoutDefinition { WidthHint = "5" } }], layoutSection).SequenceEqual([4, 3, 5]), "Indivisible remaining space is distributed in whole PDF units.");
+Assert(FormLayoutResolver.ResolveFieldGridRowWidths([fillField, fullField, fillField], layoutSection).SequenceEqual([12, 12, 12]), "Full-width fields wrap before and after Fill.");
+Assert(FormLayoutResolver.ResolveFieldGridRowWidths([halfField, halfField, fillField], layoutSection).SequenceEqual([6, 6, 12]), "Fill starts a new row when the previous row is full.");
+Assert(FormLayoutResolver.ResolveFieldGridRowWidths([], layoutSection).Count == 0, "Empty rows have no widths.");
 var repeatableField = new FormFieldDefinition { RepeatableColumnsPerItem = 3 };
 var repeatableColumn = new RepeatableListColumnDefinition();
 Assert(FormLayoutResolver.ResolveRepeatableColumnWidth(repeatableColumn, repeatableField) == 4, "Automatic repeatable width follows columns per item.");
